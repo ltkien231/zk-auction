@@ -2,7 +2,11 @@ import type { HardhatUserConfig } from "hardhat/config";
 import "@nomicfoundation/hardhat-toolbox-viem";
 
 const config: HardhatUserConfig = {
-  solidity: "0.8.28",
+  solidity: {
+    version: "0.8.28",
+    // Optimizer keeps Auction under the 24 KB contract size limit (EIP-170) once NIZK verification is included.
+    settings: { optimizer: { enabled: true, runs: 200 } },
+  },
   networks: {
     hardhat: {
       hardfork: "prague",

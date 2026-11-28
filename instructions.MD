@@ -11,7 +11,7 @@ The project previously followed SBRAC. It switched to SEAL because SBRAC does no
 1. **Current target — forward auction (max):** the highest bid wins (first-price), exactly as in SEAL.
 2. **Later — reverse auction (min):** the lowest bid wins. Only start once step 1 works end to end (see *Future: Switch to Reverse Auction*).
 
-**Out of scope for now:** Tamarin formal verification (`tamarin/`). NIZK proofs are specified below but implemented only after the auction works without them.
+**Out of scope for now:** Tamarin formal verification (`tamarin/`).
 
 **Auction type (current):**
 
@@ -124,15 +124,19 @@ Why `x_ij·R_ij` and not `r_ij·Y_ij`:
 
 ## NIZK Proofs
 
-All proofs are non-interactive via Fiat-Shamir. The challenge is
+Implemented in `contracts/NIZK.sol` (verifier), `utils/nizk.ts` (prover + identical verifier), and the statement builders `_keyBranches` / `_bitBranches` / `_roundBranches` in `Auction.sol` (mirrored by `keyBranches` / `bitBranches` / `roundBranches` in `nizk.ts`). Branch order, equation order and hash encoding must stay identical on both sides.
 
-`e = keccak256(domain || chainId || contractAddress || i || j || all statement points || all first-message points) mod r`.
+**Generic format.** Every proof is an OR (CDS) of branches; each branch is an AND of equations `pub = w·base` over the branch's witnesses. A proof is `{ e: uint256[], z: uint256[][] }`: one challenge per branch and one response per witness of that branch. The verifier recomputes each first message `t = z·base − e·pub` (one 2-term G1MSM, which also subgroup-checks both points) and accepts iff all scalars are `< r` and
 
-Every proof must bind its full context so it cannot be replayed for another bidder, another position, or another auction.
+`Σ_b e[b] ≡ uint256(keccak256(abi.encode(tag, chainid, address(this), bidder, j, aux, [base, pub]…, [t]…))) mod r`.
+
+- `tag` = `keccak256("KEY" | "BIT" | "ROUND")`; `bidder` = `msg.sender` (the index `i` is not known before registration executes); `aux` = `←j` for round proofs, 0 otherwise.
+- The context binds each proof to one chain, one contract, one bidder, one position and one proof type, so it cannot be replayed.
+- In the prover, simulated branches use uniformly random `e` and `z`. Multiplications by public scalars use noble's variable-time `multiplyUnsafe`; nonces and witnesses use constant-time `multiply`.
 
 ### π_key: Schnorr PoK (registration)
 
-For each `X_ij` and `R_ij`, `j ∈ [0, c]`: knowledge of `x_ij` such that `X_ij = x_ij·G`, and of `r_ij` such that `R_ij = r_ij·G`.
+For each `j ∈ [0, c]`, one AND proof with witnesses `(x_ij, r_ij)`: `X_ij = x_ij·G ∧ R_ij = r_ij·G`. For `j = 0` it has a third equation, `b_i0 = x_i0·R_i0`, which is π_0 (below), so there is no separate π_0 proof.
 
 ### π_bit: `ε_ij` encodes a bit (registration), 1-out-of-2 CDS
 
@@ -141,7 +145,7 @@ For each `X_ij` and `R_ij`, `j ∈ [0, c]`: knowledge of `x_ij` such that `X_ij 
 
 ### π_0: virtual 1-cryptogram (registration), Chaum-Pedersen
 
-`X_i0 = x_i0·G ∧ b_i0 = x_i0·R_i0`
+`X_i0 = x_i0·G ∧ b_i0 = x_i0·R_i0`, merged into π_key at `j = 0`.
 
 ### π_ij: cryptogram correctness (every round), 1-out-of-3 CDS
 
@@ -153,11 +157,12 @@ Let `← = ←j`. Each branch is an AND of Chaum-Pedersen statements sharing one
 | 2 | in race, `p = 0` → `d = 0` | `X_ij = x_ij·G ∧ b_ij = x_ij·Y_ij` | `X_i← = x_i←·G ∧ b_i← = x_i←·R_i←` | bit 0 |
 | 3 | already lost → `d = 0` | `X_ij = x_ij·G ∧ b_ij = x_ij·Y_ij` | `X_i← = x_i←·G ∧ b_i← = x_i←·Y_i←` | not checked |
 
-This forces exactly `d_ij = p_ij ∧ d_i(←j)`. Requirements when implementing:
+This forces exactly `d_ij = p_ij ∧ d_i(←j)`. How the implementation meets the requirements:
 
-- `←j` must be computed by the contract from the public `T` history, never taken from input.
-- The simulated branches must use uniformly random challenges and responses, otherwise the proof reveals `d_ij`.
-- All points must be validated as on-curve and in the subgroup, and must not be `O`.
+- `←j` is the contract's `lastDeciding`, never taken from input; it is also hashed as `aux`.
+- `Y_ij` is computed by the contract, never taken from input: `Y_ij = Q_ij − S_j` (see Implementation Notes).
+- `ε_ij` is passed in calldata and must match `epsilonHash[i][j]` stored at registration.
+- Every statement point passes through G1MSM, which checks it is on the curve and in the subgroup. Keys `X_ij`, `R_ij` and `b_i0` are rejected if they are `O`.
 
 ---
 
@@ -173,15 +178,17 @@ Each whitelisted bidder `V_i` submits, in one transaction:
 
 - `ε_ij` and `π_bit` for `j ∈ [1, c]` (commits the whole bid)
 - `X_ij, R_ij` and `π_key` for `j ∈ [0, c]` (all AV-net keys are published up front, so each bit then needs only one round)
-- `b_i0` and `π_0`
+- `b_i0` (proven by π_key at `j = 0`)
 - a deposit equal to the seller's
+
+Call: `addBidder(ε[c], X[c+1], R[c+1], b0, keyProofs[c+1], bitProofs[c])`. Every proof is verified before anything is stored.
 
 Once submitted, a bid cannot be changed or withdrawn. Bids must be in `[1, 2^c − 1]`: a winning bid of 0 has no real deciding position, so every bidder could claim the win.
 
 ### Phase 3: Compute Winning Price (`submitCryptogram`)
 
 - Runs bit by bit from MSB (`j = 1`) to LSB (`j = c`), one round per bit.
-- In round `j`, every bidder computes `Y_ij`, `d_ij = p_ij ∧ d_i(←j)`, `b_ij`, and `π_ij`, and submits `(b_ij, π_ij)`.
+- In round `j`, every bidder computes `Y_ij`, `d_ij = p_ij ∧ d_i(←j)`, `b_ij`, and `π_ij`, and calls `submitCryptogram(j, b_ij, ε_ij, π_ij)`. The contract checks `ε_ij` against its hash and verifies `π_ij` against its own `Y_ij`, `Y_i←`, `X`, `R` and `b_i←`.
 - Once all `n` bidders have submitted for position `j`, the contract sums `Σ_i b_ij`:
   - Sum `== O`: `T_j = 0`
   - Sum `!= O`: `T_j = 1`, and position `j` becomes the new `←` for later rounds.
@@ -211,20 +218,30 @@ Once submitted, a bid cannot be changed or withdrawn. Bids must be in `[1, 2^c �
 
 ```
 contracts/
-  BLS12381.sol         # Library: G1ADD, G1MSM, MAP_FP_TO_G1 precompile wrappers (EIP-2537)
-  Auction.sol          # Main SEAL smart contract
+  BLS12381.sol         # Library: G1ADD, G1MSM (1 and 2 terms), negation, MAP_FP_TO_G1 (EIP-2537)
+  NIZK.sol             # Generic OR-of-AND discrete-log proof verifier (Fiat-Shamir)
+  Auction.sol          # Main auction contract + proof statement builders
 
 utils/
   constants.ts         # Curve params: G_POINT, G_ZERO, Fr, Fp, BIT_LENGTH (c), N (n in tests)
   math.ts              # EC operations: scalarMul, pointAdd/Sub, pointToViem/viemToPoint helpers
   protocol.ts          # Pure protocol functions (no mutation): createBidder, computeRound, tally, ...
-  bidder.ts            # Bidder class: stateful client wrapper over protocol.ts (owns the d history)
-  simulator.ts         # Off-chain auction simulator built on Bidder (runAuction)
+  nizk.ts              # Generic prover/verifier + statement builders (mirror NIZK.sol / Auction.sol)
+  bidder.ts            # Bidder class: stateful client wrapper (owns d and b history, generates proofs)
+  simulator.ts         # Off-chain auction simulator built on Bidder; verifies every proof (runAuction)
+
+scripts/
+  gas-benchmark.ts     # `yarn gas`: full auctions for several n, writes gas/nizk.md
+
+gas/
+  baseline.md          # Step 5: gas without NIZK
+  nizk.md              # Step 6: gas with NIZK verification
   index.ts             # Re-exports
 
 test/
   Auction.ts           # Integration tests (full 6-phase auction flow, ties, misuse)
   protocol.test.ts     # Simulator vs max(bids), primitives, edge cases
+  nizk.test.ts         # Proof completeness and soundness (cheating cases per branch, replay, tampering)
   bidder.test.ts       # Bidder class through viem encoding, misuse
   math.test.ts         # Unit tests: bit helpers, EC roundtrip
 ```
@@ -233,12 +250,12 @@ test/
 
 ## Bidder Off-Chain Computation (`Bidder` class)
 
-Each bidder instantiates a `Bidder(p, c)` and calls `setIndex(i)` with the index assigned by the contract (`bidderIndex`). The class:
+Each bidder instantiates a `Bidder(p, c)`, calls `setContext({ chainId, contract, bidder })` before generating proofs, and calls `setIndex(i)` with the index assigned by the contract (`bidderIndex`). Per round it calls `round(j, Xj, Xp, T)` with `Xj = getXColumn(j)`, `Xp = getXColumn(lastDeciding)` and `T = getT()`; it checks that both columns contain its own keys. The class:
 
 1. Splits `p` into bits `p_i1 … p_ic` (MSB-first).
 2. For each `j ∈ [1, c]`: samples `α_ij, β_ij` and computes `ε_ij` and `π_bit`.
 3. For each `j ∈ [0, c]`: samples `x_ij, r_ij` and computes `X_ij, R_ij` and `π_key`.
-4. Computes `b_i0 = x_i0·R_i0` and `π_0`.
+4. Computes `b_i0 = x_i0·R_i0` (proven inside π_key at `j = 0`).
 5. After all bidders have joined, fetches all `X_kj` and computes `Y_ij = Σ_{k<i} X_kj − Σ_{k>i} X_kj`.
 6. In round `j`: reads `T_1 … T_{j−1}` from the contract to get `←j` and `d_i(←j)`, then computes `d_ij`, `b_ij`, and `π_ij`.
 7. If it is the winner (`d_ij* = 1`), reveals `r_ij*` in `declareWinner`.
@@ -270,10 +287,12 @@ Each bidder instantiates a `Bidder(p, c)` and calls `setIndex(i)` with the index
 
 ## Implementation Notes
 
-- NIZK is **deferred**: build the auction without proofs first, and implement NIZK (generation in `utils/bidder.ts`, on-chain verification in `Auction.sol`) only once the system works end to end. The NIZK Proofs section is the spec for that later step.
+- NIZK is implemented: proofs are generated in `utils/bidder.ts` and verified on-chain (`NIZK.sol`) and off-chain in the simulator.
 - Round gating is enforced in `submitCryptogram`: rounds run in order `j = 1 … c`, each bidder submits once per round, and round 1 opens only after all `n` bidders registered.
-- On-chain storage: `X_ij`, `R_ij`, `b_ij` are stored; `ε_ij` is stored only as `epsilonHash[i] = keccak256(abi.encode(ε_i1 … ε_ic))`. When NIZK is added, `ε_ij` is passed back in calldata and checked against the hash.
-- The contract stores `T` with `T[0] = 1` (`getT()`), which is the format `Bidder.cryptogram` expects.
+- On-chain storage: `X_ij`, `R_ij`, `b_ij` are stored; `ε_ij` is stored only as `epsilonHash[i][j] = keccak256(abi.encode(ε_ij))` and passed again in calldata with each round proof.
+- `Y_ij` in O(1): computing it from all `X_kj` costs O(n) storage reads per submission. Instead, at registration the contract stores `Q_ij = 2·P_ij + X_ij` (`P_ij` = column sum of earlier registrants) and keeps the column sum `S_j`; then `Y_ij = Q_ij − S_j` (`getY(i, j)`).
+- The Solidity optimizer is enabled (200 runs); without it `Auction` exceeds the 24 KB contract size limit (EIP-170).
+- The contract stores `T` with `T[0] = 1` (`getT()`), which is the format `Bidder.round` expects.
 - `BIT_LENGTH = 16` is a compile-time constant in Solidity.
 - Hardhat is configured with `hardfork: "prague"` so the local test node exposes the EIP-2537 precompiles.
 - `@noble/curves` v2.x API: use `G1.Point` (not `G1.ProjectivePoint`), `G1.Point.ZERO` for identity, `utils.randomSecretKey()` for random scalars.
@@ -306,7 +325,9 @@ Run `yarn gas` (`scripts/gas-benchmark.ts`); results in `gas/baseline.md` for n 
 
 Measure the system without proofs as a baseline.
 
-### Step 6: NIZK
+### Step 6: NIZK — done
+
+See *NIZK Proofs* and Implementation Notes. Gas with proofs is in `gas/nizk.md`.
 
 Add one proof type at a time: `π_key`, then `π_bit` and `π_0`, then `π_ij`. Write negative (soundness) tests alongside each one.
 

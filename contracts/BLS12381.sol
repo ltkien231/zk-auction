@@ -59,6 +59,57 @@ library BLS12381 {
     }
 
     /**
+     * @notice Two-term multi-scalar multiplication: a·p + b·q (EIP-2537 G1MSM, k = 2).
+     *         The precompile checks that both points are on the curve and in the subgroup.
+     */
+    function msm2(G1Point memory p, uint256 a, G1Point memory q, uint256 b)
+        internal view returns (G1Point memory r)
+    {
+        bytes memory input = abi.encodePacked(
+            p.x_a, p.x_b, p.y_a, p.y_b, bytes32(a),
+            q.x_a, q.x_b, q.y_a, q.y_b, bytes32(b)
+        );
+        (bool ok, bytes memory out) = G1MSM.staticcall(input);
+        require(ok && out.length == 128, "BLS12_G1MSM failed");
+        assembly {
+            mstore(r,           mload(add(out, 32)))
+            mstore(add(r, 32),  mload(add(out, 64)))
+            mstore(add(r, 64),  mload(add(out, 96)))
+            mstore(add(r, 96),  mload(add(out, 128)))
+        }
+    }
+
+    /// @dev Base field modulus p, split as the EIP-2537 encoding: top 16 bytes / low 32 bytes.
+    uint256 private constant P_HI = 0x1a0111ea397fe69a4b1ba7b6434bacd7;
+    uint256 private constant P_LO = 0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
+
+    /**
+     * @notice Point negation: (x, y) → (x, p − y). The point at infinity maps to itself.
+     */
+    function neg(G1Point memory p) internal pure returns (G1Point memory r) {
+        r.x_a = p.x_a;
+        r.x_b = p.x_b;
+        uint256 yHi = uint256(p.y_a);
+        uint256 yLo = uint256(p.y_b);
+        if (yHi == 0 && yLo == 0) {
+            return r; // infinity (y = 0 does not occur for other points of G1)
+        }
+        unchecked {
+            uint256 lo = P_LO - yLo;
+            uint256 borrow = yLo > P_LO ? 1 : 0;
+            r.y_a = bytes32(P_HI - yHi - borrow);
+            r.y_b = bytes32(lo);
+        }
+    }
+
+    /**
+     * @notice p − q.
+     */
+    function sub(G1Point memory p, G1Point memory q) internal view returns (G1Point memory) {
+        return add(p, neg(q));
+    }
+
+    /**
      * @notice Map a 64-byte Fp field element to a G1 point (hash-to-curve helper).
      * @param fp_a  High 32 bytes of the 64-byte Fp encoding (first 16 bytes are zero-padding).
      * @param fp_b  Low 32 bytes of the 64-byte Fp encoding.

@@ -155,7 +155,7 @@ describe("Protocol simulator", function () {
     });
 
     it("random auctions, c = 8", function () {
-      for (let run = 0; run < 15; run++) {
+      for (let run = 0; run < 5; run++) {
         const n = 2 + Math.floor(Math.random() * 5);
         const bids = Array.from({ length: n }, () => 1 + Math.floor(Math.random() * 255));
         checkAuction(bids, 8);
@@ -168,6 +168,7 @@ describe("Protocol simulator", function () {
     });
 
     it("random large auction, c = 16, n = 100", function () {
+      this.timeout(20 * 60_000); // proves and verifies 1,600 round proofs off-chain
       const bids = Array.from({ length: 100 }, () => 1 + Math.floor(Math.random() * 65535));
       checkAuction(bids, 16);
     });

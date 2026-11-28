@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import "./BLS12381.sol";
+import "./NIZK.sol";
 
 /**
  * @title Auction - decentralized sealed-bid auction (forward: highest bid wins)
@@ -9,8 +10,8 @@ import "./BLS12381.sol";
  *         position j = 0. BLS12-381 G1 via EIP-2537 (Prague) precompiles.
  *         Notation follows the paper, written additively:
  *           X_ij = x_ij·G, R_ij = r_ij·G, b_ij = x_ij·R_ij (d_ij = 1) or x_ij·Y_ij (d_ij = 0).
- *         NIZK proofs are deferred: nothing is proven yet, so a bidder can still submit
- *         cryptograms inconsistent with their commitments.
+ *         Every message is checked with a NIZK proof (see NIZK.sol and the statement builders
+ *         below; utils/nizk.ts builds the same statements off-chain).
  */
 contract Auction {
     using BLS12381 for BLS12381.G1Point;
@@ -48,15 +49,19 @@ contract Auction {
 
     // ============ Bulletin Board ============
 
-    /// @dev keccak256(abi.encode(ε_i1 … ε_ic)). Full ε is in the addBidder calldata;
-    ///      it will be passed back and checked against this hash when NIZK is added.
-    mapping(uint256 => bytes32) public epsilonHash;
+    /// @dev epsilonHash[i][j] = keccak256(abi.encode(ε_ij)), j ∈ [1, c]. The full ε_ij is in the
+    ///      addBidder calldata and is passed again with each round's proof.
+    mapping(uint256 => mapping(uint256 => bytes32)) public epsilonHash;
     /// @dev X[i][j] = X_ij, j ∈ [0, c]
     mapping(uint256 => BLS12381.G1Point[]) internal X;
     /// @dev R[i][j] = R_ij, j ∈ [0, c]
     mapping(uint256 => BLS12381.G1Point[]) internal R;
     /// @dev b[i][j] = b_ij, j ∈ [0, c] (b[i][0] = virtual 1-cryptogram)
     mapping(uint256 => mapping(uint256 => BLS12381.G1Point)) internal b;
+    /// @dev Q[i][j] = 2·P_ij + X_ij, where P_ij = Σ_{k<i} X_kj. Then Y_ij = Q_ij − S_j in O(1).
+    mapping(uint256 => BLS12381.G1Point[]) internal Q;
+    /// @dev S[j] = Σ_k X_kj (column sum, final once registration closes)
+    mapping(uint256 => BLS12381.G1Point) internal S;
 
     // ============ Rounds ============
 
@@ -130,35 +135,51 @@ contract Auction {
 
     /**
      * @notice Register: commit the bid bit by bit and publish all AV-net keys up front.
-     * @param _epsilon  ε_ij for j ∈ [1, c]  (length c)
-     * @param _X        X_ij for j ∈ [0, c]  (length c + 1)
-     * @param _R        R_ij for j ∈ [0, c]  (length c + 1)
-     * @param _b0       b_i0 = x_i0·R_i0, the virtual 1-cryptogram
+     * @param _epsilon    ε_ij for j ∈ [1, c]  (length c)
+     * @param _X          X_ij for j ∈ [0, c]  (length c + 1)
+     * @param _R          R_ij for j ∈ [0, c]  (length c + 1)
+     * @param _b0         b_i0 = x_i0·R_i0, the virtual 1-cryptogram
+     * @param _keyProofs  π_key for j ∈ [0, c]; for j = 0 it also proves b_i0 = x_i0·R_i0 (π_0)
+     * @param _bitProofs  π_bit for j ∈ [1, c]: ε_ij encodes 0 or 1
      */
     function addBidder(
         Epsilon[] calldata _epsilon,
         BLS12381.G1Point[] calldata _X,
         BLS12381.G1Point[] calldata _R,
-        BLS12381.G1Point calldata _b0
+        BLS12381.G1Point calldata _b0,
+        NIZK.Proof[] calldata _keyProofs,
+        NIZK.Proof[] calldata _bitProofs
     ) external payable {
         require(whitelisted[msg.sender], "Not whitelisted");
         require(!joined[msg.sender], "Already registered");
         require(currentRound == 0, "Registration closed");
         require(msg.value == deposit, "Must match seller deposit");
-        require(_epsilon.length == BIT_LENGTH, "Wrong number of commitments");
-        require(_X.length == BIT_LENGTH + 1 && _R.length == BIT_LENGTH + 1, "Wrong number of public keys");
+        require(_epsilon.length == BIT_LENGTH && _bitProofs.length == BIT_LENGTH, "Wrong number of commitments");
+        require(
+            _X.length == BIT_LENGTH + 1 && _R.length == BIT_LENGTH + 1 && _keyProofs.length == BIT_LENGTH + 1,
+            "Wrong number of public keys"
+        );
         require(!BLS12381.isInfinity(_b0), "b0 is infinity");
+
+        for (uint256 j = 0; j <= BIT_LENGTH; j++) _verifyKey(j, _X[j], _R[j], _b0, _keyProofs[j]);
+        for (uint256 j = 1; j <= BIT_LENGTH; j++) _verifyBit(j, _epsilon[j - 1], _bitProofs[j - 1]);
 
         uint256 i = joinedList.length;
         bidderIndex[msg.sender] = i;
         joined[msg.sender]      = true;
         joinedList.push(msg.sender);
 
-        epsilonHash[i] = keccak256(abi.encode(_epsilon));
         for (uint256 j = 0; j <= BIT_LENGTH; j++) {
-            require(!BLS12381.isInfinity(_X[j]) && !BLS12381.isInfinity(_R[j]), "Key is infinity");
-            X[i].push(_X[j]);
+            BLS12381.G1Point memory Xj = _X[j];
+            X[i].push(Xj);
             R[i].push(_R[j]);
+            // Q_ij = 2·P_ij + X_ij with P_ij = current column sum; then S_j += X_ij
+            BLS12381.G1Point memory P = S[j];
+            Q[i].push(BLS12381.add(BLS12381.add(P, P), Xj));
+            S[j] = BLS12381.add(P, Xj);
+        }
+        for (uint256 j = 1; j <= BIT_LENGTH; j++) {
+            epsilonHash[i][j] = keccak256(abi.encode(_epsilon[j - 1]));
         }
         b[i][0] = _b0;
 
@@ -170,21 +191,48 @@ contract Auction {
         }
     }
 
+    function _verifyKey(
+        uint256 j,
+        BLS12381.G1Point memory Xj,
+        BLS12381.G1Point memory Rj,
+        BLS12381.G1Point memory b0,
+        NIZK.Proof calldata proof
+    ) private view {
+        require(!BLS12381.isInfinity(Xj) && !BLS12381.isInfinity(Rj), "Key is infinity");
+        require(NIZK.verify(NIZK.TAG_KEY, msg.sender, j, 0, _keyBranches(j, Xj, Rj, b0), proof), "Invalid key proof");
+    }
+
+    function _verifyBit(uint256 j, Epsilon memory eps, NIZK.Proof calldata proof) private view {
+        require(NIZK.verify(NIZK.TAG_BIT, msg.sender, j, 0, _bitBranches(eps), proof), "Invalid bit proof");
+    }
+
     // ============ Phase 3: Compute Winning Price ============
 
     /**
-     * @notice Submit b_ij for the current round j. When all n bidders have submitted:
+     * @notice Submit b_ij for the current round j with π_ij. When all n bidders have submitted:
      *           Σ_i b_ij == O  → T_j = 0
      *           Σ_i b_ij != O  → T_j = 1, and j becomes the new deciding position ←
-     * @param _j  Bit position, must equal currentRound (1 = MSB).
-     * @param _b  The cryptogram b_ij.
+     * @param _j        Bit position, must equal currentRound (1 = MSB).
+     * @param _b        The cryptogram b_ij.
+     * @param _epsilon  ε_ij (checked against the hash stored at registration).
+     * @param _proof    π_ij: b_ij encodes d_ij = p_ij ∧ d_i(←j).
      */
-    function submitCryptogram(uint256 _j, BLS12381.G1Point calldata _b) external onlyBidder notEnded {
+    function submitCryptogram(
+        uint256 _j,
+        BLS12381.G1Point calldata _b,
+        Epsilon calldata _epsilon,
+        NIZK.Proof calldata _proof
+    ) external onlyBidder notEnded {
         require(currentRound >= 1 && currentRound <= BIT_LENGTH, "Not in a round");
         require(_j == currentRound, "Wrong round");
 
         uint256 i = bidderIndex[msg.sender];
         require(!submitted[_j][i], "Already submitted");
+        require(keccak256(abi.encode(_epsilon)) == epsilonHash[i][_j], "Commitment mismatch");
+        require(
+            NIZK.verify(NIZK.TAG_ROUND, msg.sender, _j, lastDeciding, _roundBranches(i, _j, lastDeciding, _b, _epsilon), _proof),
+            "Invalid round proof"
+        );
 
         submitted[_j][i] = true;
         b[i][_j] = _b;
@@ -289,10 +337,92 @@ contract Auction {
         return b[_i][_j];
     }
 
+    /// @notice Y_ij as the contract computes it (Q_ij − S_j); final once registration closes.
+    function getY(uint256 _i, uint256 _j) public view returns (BLS12381.G1Point memory) {
+        return BLS12381.sub(Q[_i][_j], S[_j]);
+    }
+
     /// @notice T_0 … T_j so far (T_0 = 1).
     function getT() external view returns (uint8[] memory) { return T; }
 
     function bidderCount() external view returns (uint256) { return joinedList.length; }
+
+    // ============ Statements (must match utils/nizk.ts) ============
+
+    function _eq(BLS12381.G1Point memory base, BLS12381.G1Point memory pub, uint256 w)
+        private pure returns (NIZK.Eq memory)
+    {
+        return NIZK.Eq(base, pub, w);
+    }
+
+    /// @dev π_key(j): X_j = x·G ∧ R_j = r·G; for j = 0 also b_0 = x·R_0 (π_0). Witnesses (x, r).
+    function _keyBranches(
+        uint256 j,
+        BLS12381.G1Point memory Xj,
+        BLS12381.G1Point memory Rj,
+        BLS12381.G1Point memory b0
+    ) private view returns (NIZK.Eq[][] memory br) {
+        BLS12381.G1Point memory g = G_POINT;
+        br = new NIZK.Eq[][](1);
+        br[0] = new NIZK.Eq[](j == 0 ? 3 : 2);
+        br[0][0] = _eq(g, Xj, 0);
+        br[0][1] = _eq(g, Rj, 1);
+        if (j == 0) br[0][2] = _eq(Rj, b0, 0);
+    }
+
+    /// @dev π_bit: [A = α·G ∧ E = α·B] ∨ [A = α·G ∧ E − G = α·B]. Witness α.
+    function _bitBranches(Epsilon memory eps) private view returns (NIZK.Eq[][] memory br) {
+        BLS12381.G1Point memory g = G_POINT;
+        br = new NIZK.Eq[][](2);
+        br[0] = new NIZK.Eq[](2);
+        br[0][0] = _eq(g, eps.A, 0);
+        br[0][1] = _eq(eps.B, eps.E, 0);
+        br[1] = new NIZK.Eq[](2);
+        br[1][0] = _eq(g, eps.A, 0);
+        br[1][1] = _eq(eps.B, BLS12381.sub(eps.E, g), 0);
+    }
+
+    /// @dev π_ij, witnesses (x_j, x_p, α_j), p = ←j:
+    ///      1: X_j=x_j·G ∧ b_j=x_j·R_j ∧ X_p=x_p·G ∧ b_p=x_p·R_p ∧ A=α·G ∧ E−G=α·B   (d = 1)
+    ///      2: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·R_p ∧ A=α·G ∧ E=α·B     (in race, p = 0)
+    ///      3: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·Y_p                     (already lost)
+    function _roundBranches(
+        uint256 i,
+        uint256 j,
+        uint256 p,
+        BLS12381.G1Point memory bj,
+        Epsilon memory eps
+    ) private view returns (NIZK.Eq[][] memory br) {
+        BLS12381.G1Point memory g  = G_POINT;
+        BLS12381.G1Point memory Xj = X[i][j];
+        BLS12381.G1Point memory Yj = getY(i, j);
+        BLS12381.G1Point memory Xp = X[i][p];
+        BLS12381.G1Point memory Rp = R[i][p];
+        BLS12381.G1Point memory bp = b[i][p];
+
+        br = new NIZK.Eq[][](3);
+        br[0] = new NIZK.Eq[](6);
+        br[0][0] = _eq(g, Xj, 0);
+        br[0][1] = _eq(R[i][j], bj, 0);
+        br[0][2] = _eq(g, Xp, 1);
+        br[0][3] = _eq(Rp, bp, 1);
+        br[0][4] = _eq(g, eps.A, 2);
+        br[0][5] = _eq(eps.B, BLS12381.sub(eps.E, g), 2);
+
+        br[1] = new NIZK.Eq[](6);
+        br[1][0] = _eq(g, Xj, 0);
+        br[1][1] = _eq(Yj, bj, 0);
+        br[1][2] = _eq(g, Xp, 1);
+        br[1][3] = _eq(Rp, bp, 1);
+        br[1][4] = _eq(g, eps.A, 2);
+        br[1][5] = _eq(eps.B, eps.E, 2);
+
+        br[2] = new NIZK.Eq[](4);
+        br[2][0] = _eq(g, Xj, 0);
+        br[2][1] = _eq(Yj, bj, 0);
+        br[2][2] = _eq(g, Xp, 1);
+        br[2][3] = _eq(getY(i, p), bp, 1);
+    }
 
     // ============ Internal ============
 

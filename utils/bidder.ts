@@ -1,17 +1,29 @@
 import { BIT_LENGTH, CURVE } from "./constants";
 import { G1Point, G1PointViem, pointToViem, viemToPoint } from "./math";
-import { BidderSecret, BidderRegistration, createBidder, computeRound, prevDecidingPosition } from "./protocol";
+import {
+  BidderSecret, BidderRegistration, Epsilon, computeRound, computeY, createBidder, prevDecidingPosition,
+} from "./protocol";
+import {
+  OrProof, ProofContext, TAGS, bitBranches, keyBranches, proveOr, roundBranches, roundBranchIndex,
+} from "./nizk";
 
 /** Viem-encoded ε_ij = (E_ij, A_ij, B_ij). */
 export type EpsilonViem = { E: G1PointViem; A: G1PointViem; B: G1PointViem };
 
-/** Registration data (Phase 2) in viem format, ready for contract calls. */
+/** Registration data (Phase 2) in viem format, ready for addBidder. */
 export type RegistrationViem = {
-  epsilon: EpsilonViem[]; // ε_ij at index j − 1, j ∈ [1, c]
-  X: G1PointViem[];       // X_ij at index j, j ∈ [0, c]
-  R: G1PointViem[];       // R_ij at index j, j ∈ [0, c]
-  b0: G1PointViem;        // virtual 1-cryptogram b_i0
+  epsilon: EpsilonViem[];  // ε_ij at index j − 1, j ∈ [1, c]
+  X: G1PointViem[];        // X_ij at index j, j ∈ [0, c]
+  R: G1PointViem[];        // R_ij at index j, j ∈ [0, c]
+  b0: G1PointViem;         // virtual 1-cryptogram b_i0
+  keyProofs: OrProof[];    // π_key at index j, j ∈ [0, c] (j = 0 includes π_0)
+  bitProofs: OrProof[];    // π_bit at index j − 1, j ∈ [1, c]
 };
+
+/** One round's submission as points. */
+export type RoundSubmission = { b: G1Point; epsilon: Epsilon; proof: OrProof };
+/** One round's submission in viem format, ready for submitCryptogram. */
+export type RoundSubmissionViem = { b: G1PointViem; epsilon: EpsilonViem; proof: OrProof };
 
 /** A G1 point as returned by the contract (named struct or flat 4-tuple). */
 type ViemPointLike = Parameters<typeof viemToPoint>[0];
@@ -21,8 +33,12 @@ export type PointLike = ViemPointLike | G1Point;
 const toPoint = (p: PointLike): G1Point =>
   p instanceof CURVE.G1.Point ? p : viemToPoint(p as ViemPointLike);
 
+export const epsilonToViem = (e: Epsilon): EpsilonViem => ({
+  E: pointToViem(e.E), A: pointToViem(e.A), B: pointToViem(e.B),
+});
+
 /**
- * Client-side bidder V_i. Stateful wrapper around the pure functions in protocol.ts.
+ * Client-side bidder V_i. Stateful wrapper around the pure functions in protocol.ts and nizk.ts.
  * Secrets (α, β, x, r) and the d history stay private; only public values are exposed.
  */
 export class Bidder {
@@ -32,7 +48,11 @@ export class Bidder {
   private readonly reg: BidderRegistration;
   /** d_ij submitted so far, at index j; d[0] = 1 (virtual position). */
   private readonly d: number[] = [1];
+  /** b_ij submitted so far, at index j; b[0] = b_i0. */
+  private readonly b: G1Point[];
   private _i: number | undefined;
+  private _ctx: ProofContext | undefined;
+  private _registration: RegistrationViem | undefined;
 
   /**
    * @param p  bid, integer in [1, 2^c − 1]
@@ -44,9 +64,21 @@ export class Bidder {
     this.c = c;
     this.secret = secret;
     this.reg = reg;
+    this.b = [reg.b0];
   }
 
-  // ─── Index (registration order, assigned by the contract) ─────────────────
+  // ─── Context and index ────────────────────────────────────────────────────
+
+  /** Bind proofs to a chain, contract and bidder address. Must be set before generating proofs. */
+  setContext(ctx: ProofContext) {
+    if (this._ctx !== undefined) throw new Error("Context already set");
+    this._ctx = ctx;
+  }
+
+  get context(): ProofContext {
+    if (this._ctx === undefined) throw new Error("Context not set: call setContext first");
+    return this._ctx;
+  }
 
   /** Set i (0-based array index = registration order) after addBidder. Can be set only once. */
   setIndex(i: number) {
@@ -62,51 +94,87 @@ export class Bidder {
 
   // ─── Phase 2: registration ────────────────────────────────────────────────
 
-  /** Registration data as decoded points. */
+  /** Registration data as decoded points (no proofs). */
   get registrationPoints(): BidderRegistration {
     return this.reg;
   }
 
-  /** Registration data in viem format, for addBidder. */
-  get registration(): RegistrationViem {
-    return {
-      epsilon: this.reg.epsilon.map((e) => ({
-        E: pointToViem(e.E),
-        A: pointToViem(e.A),
-        B: pointToViem(e.B),
-      })),
-      X: this.reg.X.map(pointToViem),
-      R: this.reg.R.map(pointToViem),
-      b0: pointToViem(this.reg.b0),
-    };
+  /** π_key for j ∈ [0, c] and π_bit for j ∈ [1, c]. */
+  registrationProofs(): { keyProofs: OrProof[]; bitProofs: OrProof[] } {
+    const ctx = this.context;
+    const { x, r, alpha, pBits } = this.secret;
+    const keyProofs = this.reg.X.map((X, j) =>
+      proveOr(TAGS.KEY, ctx, j, 0, keyBranches(j, X, this.reg.R[j], this.reg.b0), 0, [x[j], r[j]]),
+    );
+    const bitProofs = this.reg.epsilon.map((eps, k) =>
+      proveOr(TAGS.BIT, ctx, k + 1, 0, bitBranches(eps), pBits[k], [alpha[k]]),
+    );
+    return { keyProofs, bitProofs };
   }
 
-  // ─── Phase 3: one cryptogram per round ────────────────────────────────────
+  /** Registration data with proofs in viem format, for addBidder. Generated once and cached. */
+  get registration(): RegistrationViem {
+    if (this._registration === undefined) {
+      this._registration = {
+        epsilon: this.reg.epsilon.map(epsilonToViem),
+        X: this.reg.X.map(pointToViem),
+        R: this.reg.R.map(pointToViem),
+        b0: pointToViem(this.reg.b0),
+        ...this.registrationProofs(),
+      };
+    }
+    return this._registration;
+  }
+
+  // ─── Phase 3: one cryptogram + proof per round ────────────────────────────
 
   /**
-   * Compute b_ij for round j as a decoded point. Rounds must be called in order j = 1, 2, …, c.
-   * @param j     bit position, j ∈ [1, c]
-   * @param Xj    X_kj of every bidder k for this j, in registration order.
-   *              Pass decoded points when calling for many bidders, to decode the column once.
-   * @param T     winning-bit history T_0 … T_{j−1}, with T_0 = 1 (virtual position)
+   * Compute b_ij and π_ij for round j. Rounds must be called in order j = 1, 2, …, c.
+   * @param j   bit position, j ∈ [1, c]
+   * @param Xj  X_kj of every bidder k, in registration order (contract: getXColumn(j))
+   * @param Xp  X_kp of every bidder k for p = ←j (contract: getXColumn(lastDeciding))
+   * @param T   winning-bit history T_0 … T_{j−1}, with T_0 = 1
+   * Pass decoded points when calling for many bidders, to decode each column once.
    */
-  cryptogramPoint(j: number, Xj: readonly PointLike[], T: readonly number[]): G1Point {
+  roundPoints(j: number, Xj: readonly PointLike[], Xp: readonly PointLike[], T: readonly number[]): RoundSubmission {
     if (j < 1 || j > this.c) throw new Error(`Bit position ${j} outside [1, ${this.c}]`);
     if (this.d.length !== j) throw new Error(`Round ${j} out of order: expected round ${this.d.length}`);
     if (T[0] !== 1) throw new Error("T[0] must be 1 (virtual deciding position)");
     if (T.length < j) throw new Error(`T history must contain T_0 … T_${j - 1}`);
     const i = this.index;
-    if (Xj.length <= i) throw new Error(`Xj has ${Xj.length} keys but bidder index is ${i}`);
+    const ctx = this.context;
+    if (Xj.length <= i || Xp.length <= i) throw new Error(`Column too short for bidder index ${i}`);
 
-    const dPrev = this.d[prevDecidingPosition(T, j)];
-    const { d, b } = computeRound(this.secret, i, Xj.map(toPoint), this.reg.R[j], dPrev, j);
+    const p = prevDecidingPosition(T, j);
+    const colJ = Xj.map(toPoint);
+    const colP = Xp.map(toPoint);
+    if (!colJ[i].equals(this.reg.X[j])) throw new Error(`Xj[${i}] is not this bidder's X_ij`);
+    if (!colP[i].equals(this.reg.X[p])) throw new Error(`Xp[${i}] is not this bidder's X_i(←j), ←j = ${p}`);
+
+    const dPrev = this.d[p];
+    const { d, b } = computeRound(this.secret, i, colJ, this.reg.R[j], dPrev, j);
+    const eps = this.reg.epsilon[j - 1];
+
+    const branches = roundBranches({
+      eps,
+      Xj: this.reg.X[j], Rj: this.reg.R[j], Yj: computeY(colJ, i), bj: b,
+      Xp: this.reg.X[p], Rp: this.reg.R[p], Yp: computeY(colP, i), bp: this.b[p],
+    });
+    const real = roundBranchIndex(this.secret.pBits[j - 1], dPrev);
+    const witnesses = real === 2
+      ? [this.secret.x[j], this.secret.x[p]]
+      : [this.secret.x[j], this.secret.x[p], this.secret.alpha[j - 1]];
+    const proof = proveOr(TAGS.ROUND, ctx, j, p, branches, real, witnesses);
+
     this.d.push(d);
-    return b;
+    this.b.push(b);
+    return { b, epsilon: eps, proof };
   }
 
-  /** Same as cryptogramPoint, viem-encoded for submitCryptogram. */
-  cryptogram(j: number, Xj: readonly PointLike[], T: readonly number[]): G1PointViem {
-    return pointToViem(this.cryptogramPoint(j, Xj, T));
+  /** Same as roundPoints, viem-encoded for submitCryptogram(j, b, epsilon, proof). */
+  round(j: number, Xj: readonly PointLike[], Xp: readonly PointLike[], T: readonly number[]): RoundSubmissionViem {
+    const { b, epsilon, proof } = this.roundPoints(j, Xj, Xp, T);
+    return { b: pointToViem(b), epsilon: epsilonToViem(epsilon), proof };
   }
 
   // ─── Phase 4: winner reveal ───────────────────────────────────────────────
