@@ -1,5 +1,5 @@
 import { bls12_381 } from "@noble/curves/bls12-381.js";
-import { G_POINT, H_POINT, G_ZERO, Fr } from "./constants";
+import { Fr } from "./constants";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -62,11 +62,6 @@ export const pointAdd = (p: G1Point, q: G1Point): G1Point => p.add(q);
 export const pointSub = (p: G1Point, q: G1Point): G1Point => p.add(q.negate());
 
 export const pointNeg = (p: G1Point): G1Point => p.negate();
-
-/** Pedersen commitment: bid*G + r*H */
-export function pedersenCommit(bid: bigint, r: bigint): G1Point {
-  return scalarMul(G_POINT, bid).add(scalarMul(H_POINT, r));
-}
 
 // ─── Encoding: G1Point ↔ Viem ────────────────────────────────────────────────
 

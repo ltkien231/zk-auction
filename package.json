@@ -7,7 +7,8 @@
     "compile": "hardhat compile",
     "test": "hardhat test",
     "test-gas": "REPORT_GAS=true hardhat test",
-    "test-js": "mocha --require ts-node/register 'test/**/*.test.ts'"
+    "test-js": "mocha --require ts-node/register 'test/**/*.test.ts'",
+    "gas": "hardhat run scripts/gas-benchmark.ts"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-ignition": "^0.15.0",

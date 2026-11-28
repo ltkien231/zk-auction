@@ -1,0 +1,163 @@
+/**
+ * Step 5: gas baseline (no NIZK).
+ *
+ * Runs a full auction (deploy → register → c rounds → declare → settle → finalize) for several
+ * numbers of bidders n, records gasUsed from every receipt, and writes gas/baseline.md.
+ *
+ * Usage: npx hardhat run scripts/gas-benchmark.ts
+ *        N_LIST=2,4,8 npx hardhat run scripts/gas-benchmark.ts
+ */
+import hre from "hardhat";
+import { mkdirSync, writeFileSync } from "fs";
+import { getAddress, parseEther, Hex } from "viem";
+import { Bidder, BIT_LENGTH, G_POINT, pointToViem, viemToPoint, lastDecidingPosition } from "../utils";
+
+const c = BIT_LENGTH;
+const DEPOSIT = parseEther("1");
+const N_LIST = (process.env.N_LIST ?? "2,4,8,16,32,64,100").split(",").map(Number);
+
+type Stats = { min: bigint; max: bigint; avg: bigint; count: number; total: bigint };
+
+function stats(xs: bigint[]): Stats {
+  const total = xs.reduce((a, b) => a + b, 0n);
+  return {
+    min: xs.reduce((a, b) => (b < a ? b : a)),
+    max: xs.reduce((a, b) => (b > a ? b : a)),
+    avg: total / BigInt(xs.length),
+    count: xs.length,
+    total,
+  };
+}
+
+/** Deterministic bids in [1, 2^c − 1] (LCG), so runs are comparable. */
+function bidsFor(n: number): number[] {
+  let s = 12345 + n;
+  return Array.from({ length: n }, () => {
+    s = (s * 1103515245 + 12345) % 2 ** 31;
+    return 1 + (s % (2 ** c - 1));
+  });
+}
+
+async function runOnce(n: number) {
+  const publicClient = await hre.viem.getPublicClient();
+  const [seller, ...rest] = await hre.viem.getWalletClients();
+  if (rest.length < n) throw new Error(`Need ${n + 1} accounts, have ${rest.length + 1}`);
+  const wallets = rest.slice(0, n);
+
+  const gasOf = async (hash: Hex) => (await publicClient.waitForTransactionReceipt({ hash })).gasUsed;
+  const inputBytes = async (hash: Hex) => ((await publicClient.getTransaction({ hash })).input.length - 2) / 2;
+
+  // Phase 1
+  const { contract: auction, deploymentTransaction } = await hre.viem.sendDeploymentTransaction(
+    "Auction",
+    [wallets.map((w) => getAddress(w.account.address)), pointToViem(G_POINT)],
+    { value: DEPOSIT },
+  );
+  const deployGas = await gasOf(deploymentTransaction.hash);
+
+  // Phase 2
+  const bidders = bidsFor(n).map((p) => new Bidder(p, c));
+  const addGas: bigint[] = [];
+  let addCalldata = 0;
+  for (let k = 0; k < n; k++) {
+    const reg = bidders[k].registration;
+    const hash = await auction.write.addBidder([reg.epsilon, reg.X, reg.R, reg.b0], {
+      account: wallets[k].account,
+      value: DEPOSIT,
+    });
+    addGas.push(await gasOf(hash));
+    if (k === 0) addCalldata = await inputBytes(hash);
+    bidders[k].setIndex(Number(await auction.read.bidderIndex([wallets[k].account.address])));
+  }
+
+  // Phase 3
+  const submitFirst: bigint[] = [];   // first submission of a round: writes roundSum from zero
+  const submitMiddle: bigint[] = [];  // neither first nor last (exists only for n ≥ 3)
+  const submitClosing: bigint[] = []; // last submission: computes T_j and clears roundSum (refund)
+  for (let j = 1; j <= c; j++) {
+    const Xj = (await auction.read.getXColumn([BigInt(j)])).map(viemToPoint);
+    const T = (await auction.read.getT()).map(Number);
+    for (let k = 0; k < n; k++) {
+      const hash = await auction.write.submitCryptogram([BigInt(j), bidders[k].cryptogram(j, Xj, T)], {
+        account: wallets[k].account,
+      });
+      (k === n - 1 ? submitClosing : k === 0 ? submitFirst : submitMiddle).push(await gasOf(hash));
+    }
+  }
+
+  // Phase 4
+  const T = (await auction.read.getT()).map(Number);
+  const jStar = lastDecidingPosition(T);
+  const w = bidders.findIndex((v) => v.isWinner(jStar));
+  const declareGas = await gasOf(
+    await auction.write.declareWinner([bidders[w].reveal(jStar)], { account: wallets[w].account }),
+  );
+
+  // Phases 5–6
+  const price = await auction.read.winningPrice();
+  const settleGas = await gasOf(await auction.write.settle({ account: wallets[w].account, value: price }));
+  const finalizeGas = await gasOf(await auction.write.finalize({ account: seller.account }));
+
+  const add = stats(addGas);
+  const first = stats(submitFirst);
+  const middle = submitMiddle.length ? stats(submitMiddle) : undefined;
+  const closing = stats(submitClosing);
+  const allSubmits = stats([...submitFirst, ...submitMiddle, ...submitClosing]);
+  const total = deployGas + add.total + allSubmits.total + declareGas + settleGas + finalizeGas;
+
+  return {
+    n, deployGas, add, addCalldata, first, middle, closing, allSubmits, declareGas, settleGas, finalizeGas, total,
+    perBidderRounds: allSubmits.total / BigInt(n),
+  };
+}
+
+const fmt = (x: bigint | number) => x.toLocaleString("en-US");
+
+async function main() {
+  const rows = [];
+  for (const n of N_LIST) {
+    const t0 = Date.now();
+    const r = await runOnce(n);
+    rows.push(r);
+    console.log(`n = ${n}: total ${fmt(r.total)} gas (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+  }
+
+  const lines: string[] = [];
+  lines.push("# Gas Baseline (no NIZK)", "");
+  lines.push(`Generated by \`scripts/gas-benchmark.ts\` on ${new Date().toISOString().slice(0, 10)}.`);
+  lines.push(`Hardhat network, hardfork prague (EIP-2537), solc 0.8.28 without optimizer, c = ${c}.`);
+  lines.push("Bids are deterministic per n; gas does not depend on the bid values beyond a few hundred gas.", "");
+
+  lines.push("## Per call", "");
+  lines.push("| n | deploy | addBidder (avg) | submit: first in round | submit: middle | submit: closes round | submit: avg | declareWinner | settle | finalize |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|");
+  for (const r of rows) {
+    lines.push(`| ${r.n} | ${fmt(r.deployGas)} | ${fmt(r.add.avg)} | ${fmt(r.first.avg)} | ${r.middle ? fmt(r.middle.avg) : "–"} | ${fmt(r.closing.avg)} | ${fmt(r.allSubmits.avg)} | ${fmt(r.declareGas)} | ${fmt(r.settleGas)} | ${fmt(r.finalizeGas)} |`);
+  }
+
+  lines.push("", "## Totals", "");
+  lines.push("| n | per bidder: addBidder + c rounds | whole auction | whole auction / n |");
+  lines.push("|---|---|---|---|");
+  for (const r of rows) {
+    lines.push(`| ${r.n} | ${fmt(r.add.avg + r.perBidderRounds)} | ${fmt(r.total)} | ${fmt(r.total / BigInt(r.n))} |`);
+  }
+
+  lines.push("", "## Notes", "");
+  lines.push(`- addBidder calldata: ${fmt(rows[0].addCalldata)} bytes (c ε commitments + 2(c+1) keys + b_i0, 128 bytes per point).`);
+  lines.push("- submitCryptogram costs depend on the position within a round, not on the bid: the first submitter writes roundSum into empty storage (4 slots, zero → non-zero); the closing submitter computes T_j and deletes roundSum, whose storage refund makes it cheaper than a middle submission even though it does more work (and in round c it also computes the winning price).");
+  lines.push("- settle refunds n − 1 losing deposits in one transaction, so it grows linearly with n.");
+  const minOf = (xs: bigint[]) => xs.reduce((a, b) => (b < a ? b : a));
+  const maxOf = (xs: bigint[]) => xs.reduce((a, b) => (b > a ? b : a));
+  lines.push(`- Range over all runs: addBidder ${fmt(minOf(rows.map((r) => r.add.min)))}–${fmt(maxOf(rows.map((r) => r.add.max)))}, ` +
+    `submitCryptogram ${fmt(minOf(rows.map((r) => r.allSubmits.min)))}–${fmt(maxOf(rows.map((r) => r.allSubmits.max)))}.`);
+  lines.push("- deploy grows with n because the constructor stores the whitelist (one storage slot per address).");
+
+  mkdirSync("gas", { recursive: true });
+  writeFileSync("gas/baseline.md", lines.join("\n") + "\n");
+  console.log("\n" + lines.join("\n"));
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

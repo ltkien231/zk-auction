@@ -6,6 +6,7 @@ const config: HardhatUserConfig = {
   networks: {
     hardhat: {
       hardfork: "prague",
+      accounts: { count: 101 }, // 1 seller + up to 100 bidders (large-auction test)
     },
   },
   gasReporter: {
