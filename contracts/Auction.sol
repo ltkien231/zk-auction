@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.28;
+pragma solidity 0.8.28;
 
 import "./BLS12381.sol";
 import "./NIZK.sol";
@@ -121,8 +121,15 @@ contract Auction {
         deposit = msg.value;
         n       = _whitelist.length;
 
+        // A zero or duplicate entry would make n larger than the number of addresses that can
+        // register, so registration would never complete and the deposits would stay locked.
+        // The seller may not bid in its own auction.
         for (uint256 k = 0; k < _whitelist.length; k++) {
-            whitelisted[_whitelist[k]] = true;
+            address a = _whitelist[k];
+            require(a != address(0), "Zero address in whitelist");
+            require(a != msg.sender, "Seller cannot bid");
+            require(!whitelisted[a], "Duplicate in whitelist");
+            whitelisted[a] = true;
         }
         T.push(1); // T_0 = 1
     }

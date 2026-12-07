@@ -127,6 +127,17 @@ describe("Auction", function () {
       await expect(hre.viem.deployContract("Auction", [[a.account.address]], { value: DEPOSIT }))
         .to.be.rejectedWith("Need at least 2 bidders");
     });
+
+    it("rejects a whitelist with a zero address, a duplicate, or the seller", async function () {
+      const [seller, a, b] = await hre.viem.getWalletClients();
+      const zero = "0x0000000000000000000000000000000000000000";
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, zero]], { value: DEPOSIT }))
+        .to.be.rejectedWith("Zero address in whitelist");
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address, a.account.address]], { value: DEPOSIT }))
+        .to.be.rejectedWith("Duplicate in whitelist");
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, seller.account.address]], { value: DEPOSIT }))
+        .to.be.rejectedWith("Seller cannot bid");
+    });
   });
 
   // ─── Phase 2 ───────────────────────────────────────────────────────────────

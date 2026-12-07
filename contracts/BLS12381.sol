@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: UNLICENSED
-pragma solidity ^0.8.28;
+pragma solidity 0.8.28;
 
 /**
  * @title BLS12381
@@ -18,7 +18,6 @@ pragma solidity ^0.8.28;
 library BLS12381 {
     address private constant G1ADD        = address(0x0b);
     address private constant G1MSM        = address(0x0c);
-    address private constant MAP_FP_TO_G1 = address(0x10);
 
     struct G1Point {
         bytes32 x_a;
@@ -118,23 +117,6 @@ library BLS12381 {
      */
     function sub(G1Point memory p, G1Point memory q) internal view returns (G1Point memory) {
         return add(p, neg(q));
-    }
-
-    /**
-     * @notice Map a 64-byte Fp field element to a G1 point (hash-to-curve helper).
-     * @param fp_a  High 32 bytes of the 64-byte Fp encoding (first 16 bytes are zero-padding).
-     * @param fp_b  Low 32 bytes of the 64-byte Fp encoding.
-     */
-    function mapFpToG1(bytes32 fp_a, bytes32 fp_b) internal view returns (G1Point memory r) {
-        bytes memory input = abi.encodePacked(fp_a, fp_b);
-        (bool ok, bytes memory out) = MAP_FP_TO_G1.staticcall(input);
-        require(ok && out.length == 128, "BLS12_MAP_FP_TO_G1 failed");
-        assembly {
-            mstore(r,           mload(add(out, 32)))
-            mstore(add(r, 32),  mload(add(out, 64)))
-            mstore(add(r, 64),  mload(add(out, 96)))
-            mstore(add(r, 96),  mload(add(out, 128)))
-        }
     }
 
     /**
