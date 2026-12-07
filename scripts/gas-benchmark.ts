@@ -10,7 +10,7 @@
 import hre from "hardhat";
 import { mkdirSync, writeFileSync } from "fs";
 import { getAddress, parseEther, Hex } from "viem";
-import { Bidder, BIT_LENGTH, G_POINT, pointToViem, viemToPoint, lastDecidingPosition } from "../utils";
+import { Bidder, BIT_LENGTH, viemToPoint, lastDecidingPosition } from "../utils";
 
 const c = BIT_LENGTH;
 const DEPOSIT = parseEther("1");
@@ -50,7 +50,7 @@ async function runOnce(n: number) {
   // Phase 1
   const { contract: auction, deploymentTransaction } = await hre.viem.sendDeploymentTransaction(
     "Auction",
-    [wallets.map((w) => getAddress(w.account.address)), pointToViem(G_POINT)],
+    [wallets.map((w) => getAddress(w.account.address))],
     { value: DEPOSIT },
   );
   const deployGas = await gasOf(deploymentTransaction.hash);

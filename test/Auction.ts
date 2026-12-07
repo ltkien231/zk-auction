@@ -32,7 +32,7 @@ async function deploy(nBidders: number) {
   const [seller, ...rest] = await hre.viem.getWalletClients();
   const wallets   = rest.slice(0, nBidders);
   const whitelist = wallets.map((w) => getAddress(w.account.address));
-  const auction   = await hre.viem.deployContract("Auction", [whitelist, G_VIEM], { value: DEPOSIT });
+  const auction   = await hre.viem.deployContract("Auction", [whitelist], { value: DEPOSIT });
   const publicClient = await hre.viem.getPublicClient();
   return { auction, seller, wallets, publicClient };
 }
@@ -122,9 +122,9 @@ describe("Auction", function () {
 
     it("rejects a deploy without deposit or with fewer than 2 bidders", async function () {
       const [, a, b] = await hre.viem.getWalletClients();
-      await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address], G_VIEM]))
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address]]))
         .to.be.rejectedWith("Seller must deposit");
-      await expect(hre.viem.deployContract("Auction", [[a.account.address], G_VIEM], { value: DEPOSIT }))
+      await expect(hre.viem.deployContract("Auction", [[a.account.address]], { value: DEPOSIT }))
         .to.be.rejectedWith("Need at least 2 bidders");
     });
   });
