@@ -23,6 +23,7 @@ library NIZK {
     bytes32 internal constant TAG_KEY   = keccak256("KEY");
     bytes32 internal constant TAG_BIT   = keccak256("BIT");
     bytes32 internal constant TAG_ROUND = keccak256("ROUND");
+    bytes32 internal constant TAG_LOSE  = keccak256("LOSE");
 
     struct Eq {
         BLS12381.G1Point base;

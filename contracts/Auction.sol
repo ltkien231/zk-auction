@@ -12,6 +12,12 @@ import "./NIZK.sol";
  *           X_ij = x_ij·G, R_ij = r_ij·G, b_ij = x_ij·R_ij (d_ij = 1) or x_ij·Y_ij (d_ij = 0).
  *         Every message is checked with a NIZK proof (see NIZK.sol and the statement builders
  *         below; utils/nizk.ts builds the same statements off-chain).
+ *
+ *         Every phase that waits for a party has a deadline. When it passes, anyone can call the
+ *         matching timeout: the parties that did not act lose their deposit, everyone else is
+ *         refunded, and the auction ends (registration, rounds, reveal, settle; finalize has none).
+ *         All payouts are credited and collected with withdraw(), so a recipient that rejects
+ *         ETH cannot block a timeout or the settlement.
  */
 contract Auction {
     using BLS12381 for BLS12381.G1Point;
@@ -24,6 +30,18 @@ contract Auction {
         BLS12381.G1Point A;
         BLS12381.G1Point B;
     }
+
+    /// @notice Lengths of the phases, in seconds (set by the seller at deploy time).
+    struct Periods {
+        uint256 registration; // from deployment until all n bidders have registered
+        uint256 round;        // per round j, from the moment round j opens
+        uint256 reveal;       // for the winner's reveal, from the end of round c
+        uint256 lose;         // for π_lose, from the reveal deadline (only if nobody revealed)
+        uint256 settle;       // for the winner's payment, from declareWinner
+    }
+
+    /// @notice Which timeout ended the auction.
+    enum Timeout { Registration, Round, Reveal, Settle }
 
     /// @notice Bid bit-length c
     uint16 public constant BIT_LENGTH = 16;
@@ -41,6 +59,23 @@ contract Auction {
     address[] public joinedList;
     mapping(address => bool) public joined;
     mapping(address => uint256) public bidderIndex;
+
+    // ============ Deadlines ============
+
+    uint256 public immutable registrationDeadline;
+    uint256 public immutable roundPeriod;
+    uint256 public immutable revealPeriod;
+    uint256 public immutable losePeriod;
+    uint256 public immutable settlePeriod;
+
+    /// @notice Deadline of the round in progress (set when the round opens).
+    uint256 public roundDeadline;
+    /// @notice After round c: the winner may reveal until revealDeadline; if nobody did, losers
+    ///         may post π_lose until loseDeadline (two-stage reveal).
+    uint256 public revealDeadline;
+    uint256 public loseDeadline;
+    /// @notice The winner must pay until settleDeadline (set by declareWinner).
+    uint256 public settleDeadline;
 
     // ============ Bulletin Board ============
 
@@ -82,13 +117,21 @@ contract Auction {
     bool public settled;
     bool public auctionEnded;
 
+    /// @notice lost[i]: bidder i proved with π_lose that b_ij* is a 0-cryptogram.
+    mapping(uint256 => bool) public lost;
+    /// @notice ETH each address can collect with withdraw().
+    mapping(address => uint256) public owed;
+
     // ============ Events ============
 
     event BidderAdded(address indexed bidder, uint256 index);
-    event RoundStarted(uint256 indexed j);
+    event RoundStarted(uint256 indexed j, uint256 deadline);
     event CryptogramSubmitted(uint256 indexed j, uint256 indexed index);
     event RoundCompleted(uint256 indexed j, uint8 T_j);
     event WinnerDeclared(address indexed winner, uint256 winningPrice);
+    event LossProved(address indexed bidder);
+    event Slashed(address indexed bidder, Timeout phase);
+    event TimedOut(Timeout phase);
 
     // ============ Modifiers ============
 
@@ -111,15 +154,22 @@ contract Auction {
 
     /**
      * @param _whitelist  Addresses allowed to bid; n = _whitelist.length.
+     * @param _periods    Phase lengths in seconds (see Periods).
      *         The generator G is the fixed standard generator (BLS12381.generator()).
      */
-    constructor(address[] memory _whitelist) payable {
+    constructor(address[] memory _whitelist, Periods memory _periods) payable {
         require(msg.value > 0, "Seller must deposit");
         require(_whitelist.length >= 2, "Need at least 2 bidders");
 
         seller  = msg.sender;
         deposit = msg.value;
         n       = _whitelist.length;
+
+        registrationDeadline = block.timestamp + _periods.registration;
+        roundPeriod  = _periods.round;
+        revealPeriod = _periods.reveal;
+        losePeriod   = _periods.lose;
+        settlePeriod = _periods.settle;
 
         // A zero or duplicate entry would make n larger than the number of addresses that can
         // register, so registration would never complete and the deposits would stay locked.
@@ -152,7 +202,8 @@ contract Auction {
         BLS12381.G1Point calldata _b0,
         NIZK.Proof[] calldata _keyProofs,
         NIZK.Proof[] calldata _bitProofs
-    ) external payable {
+    ) external payable notEnded {
+        require(block.timestamp <= registrationDeadline, "Registration deadline passed");
         require(whitelisted[msg.sender], "Not whitelisted");
         require(!joined[msg.sender], "Already registered");
         require(currentRound == 0, "Registration closed");
@@ -189,9 +240,20 @@ contract Auction {
         emit BidderAdded(msg.sender, i);
 
         if (joinedList.length == n) {
-            currentRound = 1;
-            emit RoundStarted(1);
+            currentRound  = 1;
+            roundDeadline = block.timestamp + roundPeriod;
+            emit RoundStarted(1, roundDeadline);
         }
+    }
+
+    /**
+     * @notice After the registration deadline, if fewer than n bidders registered: refund
+     *         everyone (nobody is blamed: not registering costs nobody a deposit) and end.
+     */
+    function timeoutRegistration() external notEnded {
+        require(currentRound == 0, "Registration complete");
+        require(block.timestamp > registrationDeadline, "Deadline not reached");
+        _endAfterTimeout(Timeout.Registration);
     }
 
     function _verifyKey(
@@ -228,6 +290,7 @@ contract Auction {
     ) external onlyBidder notEnded {
         require(currentRound >= 1 && currentRound <= BIT_LENGTH, "Not in a round");
         require(_j == currentRound, "Wrong round");
+        require(block.timestamp <= roundDeadline, "Round deadline passed");
 
         uint256 i = bidderIndex[msg.sender];
         require(lastRound[i] < _j, "Already submitted");
@@ -254,11 +317,24 @@ contract Auction {
             currentRound = _j + 1;
 
             if (currentRound > BIT_LENGTH) {
-                winningPrice = _bitsToPrice();
+                winningPrice   = _bitsToPrice();
+                revealDeadline = block.timestamp + revealPeriod;
+                loseDeadline   = revealDeadline + losePeriod;
             } else {
-                emit RoundStarted(currentRound);
+                roundDeadline = block.timestamp + roundPeriod;
+                emit RoundStarted(currentRound, roundDeadline);
             }
         }
+    }
+
+    /**
+     * @notice After the round deadline, if round j is incomplete: every bidder without a
+     *         submission for j loses its deposit, everyone else is refunded, and the auction ends.
+     */
+    function timeoutRound() external notEnded {
+        require(currentRound >= 1 && currentRound <= BIT_LENGTH, "Not in a round");
+        require(block.timestamp > roundDeadline, "Deadline not reached");
+        _endAfterTimeout(Timeout.Round);
     }
 
     // ============ Phase 4: Declare Winner ============
@@ -272,6 +348,7 @@ contract Auction {
     function declareWinner(uint256 _r) external onlyBidder notEnded {
         require(currentRound == BIT_LENGTH + 1, "Rounds not finished");
         require(winner == address(0), "Winner already declared");
+        require(block.timestamp <= revealDeadline, "Reveal deadline passed");
         uint256 jStar = lastDeciding;
         require(jStar > 0, "No deciding position");
 
@@ -280,46 +357,99 @@ contract Auction {
         require(BLS12381.eq(BLS12381.scalarMul(X[i][jStar], _r), b[i][jStar]), "Invalid reveal");
 
         winner = msg.sender;
+        settleDeadline = block.timestamp + settlePeriod;
         emit WinnerDeclared(msg.sender, winningPrice);
+    }
+
+    /**
+     * @notice π_lose: after the reveal deadline, if nobody revealed, a loser proves that its
+     *         b_ij* is a 0-cryptogram (X_ij* = x·G ∧ b_ij* = x·Y_ij*), i.e. d_ij* = 0. The winner
+     *         holds a 1-cryptogram at j* and cannot produce this proof.
+     */
+    function proveLoss(NIZK.Proof calldata _proof) external onlyBidder notEnded {
+        require(currentRound == BIT_LENGTH + 1, "Rounds not finished");
+        require(winner == address(0), "Winner already declared");
+        require(block.timestamp > revealDeadline, "Loss window not open");
+        require(block.timestamp <= loseDeadline, "Loss window closed");
+
+        uint256 i = bidderIndex[msg.sender];
+        require(!lost[i], "Loss already proved");
+        uint256 jStar = lastDeciding;
+        require(
+            NIZK.verify(NIZK.TAG_LOSE, msg.sender, jStar, 0, _loseBranches(i, jStar), _proof),
+            "Invalid loss proof"
+        );
+
+        lost[i] = true;
+        emit LossProved(msg.sender);
+    }
+
+    /**
+     * @notice After the loss window, if nobody revealed: every bidder that did not prove a loss
+     *         loses its deposit (some bidder holds the 1-cryptogram at j* and cannot prove a loss),
+     *         everyone else is refunded, and the auction ends.
+     */
+    function timeoutReveal() external notEnded {
+        require(currentRound == BIT_LENGTH + 1, "Rounds not finished");
+        require(winner == address(0), "Winner already declared");
+        require(block.timestamp > loseDeadline, "Deadline not reached");
+        _endAfterTimeout(Timeout.Reveal);
     }
 
     // ============ Phase 5: Settlement ============
 
     /**
-     * @notice The winner pays the winning price; losing bidders get their deposits back.
+     * @notice The winner pays the winning price; losing bidders' deposits become withdrawable.
      */
     function settle() external payable notEnded {
         require(winner != address(0), "Winner not declared");
         require(msg.sender == winner, "Only winner can settle");
         require(!settled, "Already settled");
+        require(block.timestamp <= settleDeadline, "Settle deadline passed");
         require(msg.value == winningPrice, "Must pay winning price");
 
         settled = true;
         for (uint256 k = 0; k < joinedList.length; k++) {
             address bidder = joinedList[k];
-            if (bidder != winner) {
-                (bool ok,) = bidder.call{value: deposit}("");
-                require(ok, "Refund failed");
-            }
+            if (bidder != winner) owed[bidder] += deposit;
         }
+    }
+
+    /**
+     * @notice After the settle deadline, if the winner has not paid: the winner loses its deposit,
+     *         everyone else is refunded, and the auction ends.
+     */
+    function timeoutSettle() external notEnded {
+        require(winner != address(0), "Winner not declared");
+        require(!settled, "Already settled");
+        require(block.timestamp > settleDeadline, "Deadline not reached");
+        _endAfterTimeout(Timeout.Settle);
     }
 
     // ============ Phase 6: Finalize ============
 
     /**
      * @notice After delivering the item, the seller receives the winning price and their deposit;
-     *         the winner gets their deposit back.
+     *         the winner gets their deposit back (both via withdraw). No deadline: delivery is
+     *         off-chain and the seller is trusted for it.
      */
     function finalize() external onlySeller notEnded {
         require(settled, "Not settled");
 
         auctionEnded = true;
+        owed[seller] += deposit + winningPrice;
+        owed[winner] += deposit;
+    }
 
-        (bool ok1,) = seller.call{value: deposit + winningPrice}("");
-        require(ok1, "Seller payment failed");
+    // ============ Payouts ============
 
-        (bool ok2,) = winner.call{value: deposit}("");
-        require(ok2, "Winner refund failed");
+    /// @notice Collect the ETH credited to the caller.
+    function withdraw() external {
+        uint256 amount = owed[msg.sender];
+        require(amount > 0, "Nothing to withdraw");
+        owed[msg.sender] = 0;
+        (bool ok,) = msg.sender.call{value: amount}("");
+        require(ok, "Withdraw failed");
     }
 
     // ============ Views ============
@@ -371,7 +501,7 @@ contract Auction {
         BLS12381.G1Point memory Xj,
         BLS12381.G1Point memory Rj,
         BLS12381.G1Point memory b0
-    ) private view returns (NIZK.Eq[][] memory br) {
+    ) private pure returns (NIZK.Eq[][] memory br) {
         BLS12381.G1Point memory g = BLS12381.generator();
         br = new NIZK.Eq[][](1);
         br[0] = new NIZK.Eq[](j == 0 ? 3 : 2);
@@ -434,7 +564,50 @@ contract Auction {
         br[2][3] = _eq(getY(i, p), bp, 1);
     }
 
+    /// @dev π_lose: X_j* = x·G ∧ b_j* = x·Y_j*. Witness x.
+    function _loseBranches(uint256 i, uint256 jStar) private view returns (NIZK.Eq[][] memory br) {
+        br = new NIZK.Eq[][](1);
+        br[0] = new NIZK.Eq[](2);
+        br[0][0] = _eq(BLS12381.generator(), X[i][jStar], 0);
+        br[0][1] = _eq(getY(i, jStar), b[i][jStar], 0);
+    }
+
     // ============ Internal ============
+
+    /**
+     * @dev End the auction after a timeout. Blamed bidders lose their deposit; it is split equally
+     *      among the other registered bidders, and the remainder (all of it if every bidder is
+     *      blamed) goes to the seller. Everyone else gets their own deposit back. Giving slashed
+     *      deposits to the bidders, not the seller, means a seller colluding with a staller gains
+     *      nothing from aborting the auction.
+     */
+    function _endAfterTimeout(Timeout phase) private {
+        auctionEnded = true;
+        uint256 total = joinedList.length;
+        uint256 nBlamed;
+        for (uint256 k = 0; k < total; k++) {
+            if (_isBlamed(phase, k)) nBlamed++;
+        }
+        uint256 slashed = nBlamed * deposit;
+        uint256 share = nBlamed < total ? slashed / (total - nBlamed) : 0;
+
+        for (uint256 k = 0; k < total; k++) {
+            address bidder = joinedList[k];
+            if (_isBlamed(phase, k)) emit Slashed(bidder, phase);
+            else owed[bidder] += deposit + share;
+        }
+        owed[seller] += deposit + slashed - share * (total - nBlamed);
+        emit TimedOut(phase);
+    }
+
+    /// @dev Who is blamed by each timeout (the contract's version of the Tamarin restrictions
+    ///      RoundBlame and RevealBlame).
+    function _isBlamed(Timeout phase, uint256 k) private view returns (bool) {
+        if (phase == Timeout.Round)  return lastRound[k] < currentRound; // no submission for this round
+        if (phase == Timeout.Reveal) return !lost[k];                    // neither revealed nor proved a loss
+        if (phase == Timeout.Settle) return joinedList[k] == winner;     // winner did not pay
+        return false;                                                    // registration: nobody
+    }
 
     /// @dev Winning price from T_1 … T_c (MSB-first).
     function _bitsToPrice() private view returns (uint256 price) {

@@ -3,7 +3,8 @@ import { G_POINT } from "../utils/constants";
 import { pointAdd, randomScalar, scalarMul } from "../utils/math";
 import { commitBit, computeY, createBidder, cryptogram } from "../utils/protocol";
 import {
-  OrProof, ProofContext, R_ORDER, TAGS, bitBranches, keyBranches, proveOr, roundBranches, roundBranchIndex, verifyOr,
+  OrProof, ProofContext, R_ORDER, TAGS, bitBranches, keyBranches, loseBranches, proveOr, roundBranches, roundBranchIndex,
+  verifyOr,
 } from "../utils/nizk";
 
 const ctx: ProofContext = {
@@ -152,6 +153,35 @@ describe("NIZK", function () {
       const proof = proveOr(TAGS.KEY, ctx, 1, 0, br, 0, [A.secret.x[1], A.secret.r[1]]);
       expect(verifyOr(TAGS.ROUND, ctx, 1, 0, br, proof)).to.be.false;
       expect(s.prove(s.one, 0)).to.be.true;
+    });
+  });
+  describe("π_lose (Chaum-Pedersen: b_j* is a 0-cryptogram)", function () {
+    // Bidder A (index 0) against B (index 1) at a position jStar, c = 2.
+    const A = createBidder(3, 2);
+    const B = createBidder(3, 2);
+    const jStar = 2;
+    const Y = computeY([A.reg.X[jStar], B.reg.X[jStar]], 0);
+    const x = A.secret.x[jStar];
+    const zero = cryptogram(0, x, A.reg.R[jStar], Y);
+    const one = cryptogram(1, x, A.reg.R[jStar], Y);
+    const prove = (b: typeof zero, c: ProofContext = ctx, j = jStar) =>
+      proveOr(TAGS.LOSE, c, j, 0, loseBranches(A.reg.X[jStar], Y, b), 0, [x]);
+    const verify = (b: typeof zero, proof: OrProof, c: ProofContext = ctx, j = jStar) =>
+      verifyOr(TAGS.LOSE, c, j, 0, loseBranches(A.reg.X[jStar], Y, b), proof);
+
+    it("accepts a loser's proof (completeness)", function () {
+      expect(verify(zero, prove(zero))).to.be.true;
+    });
+
+    it("rejects a winner's proof: a 1-cryptogram is not x·Y (soundness)", function () {
+      expect(verify(one, prove(one))).to.be.false;
+    });
+
+    it("rejects a proof bound to another bidder, position or proof type", function () {
+      const proof = prove(zero);
+      expect(verify(zero, proof, other)).to.be.false;
+      expect(verify(zero, proof, ctx, jStar - 1)).to.be.false;
+      expect(verifyOr(TAGS.ROUND, ctx, jStar, 0, loseBranches(A.reg.X[jStar], Y, zero), proof)).to.be.false;
     });
   });
 });

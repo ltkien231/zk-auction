@@ -1,7 +1,7 @@
 /**
  * Gas report: Step 5 baseline without NIZK is gas/baseline.md; this script now writes gas/nizk.md.
  *
- * Runs a full auction (deploy → register → c rounds → declare → settle → finalize) for several
+ * Runs a full auction (deploy → register → c rounds → declare → settle → finalize → withdraw) for several
  * numbers of bidders n, records gasUsed from every receipt, and writes the report (OUT, default gas/nizk.md).
  *
  * Usage: npx hardhat run scripts/gas-benchmark.ts
@@ -14,6 +14,9 @@ import { Bidder, BIT_LENGTH, viemToPoint, lastDecidingPosition } from "../utils"
 
 const c = BIT_LENGTH;
 const DEPOSIT = parseEther("1");
+/** Phase lengths: long enough that no deadline passes during a benchmark run. */
+const DAY = 24n * 60n * 60n;
+const PERIODS = { registration: DAY, round: DAY, reveal: DAY, lose: DAY, settle: DAY };
 const N_LIST = (process.env.N_LIST ?? "2,4,8,16,32,64,100").split(",").map(Number);
 
 type Stats = { min: bigint; max: bigint; avg: bigint; count: number; total: bigint };
@@ -50,7 +53,7 @@ async function runOnce(n: number) {
   // Phase 1
   const { contract: auction, deploymentTransaction } = await hre.viem.sendDeploymentTransaction(
     "Auction",
-    [wallets.map((w) => getAddress(w.account.address))],
+    [wallets.map((w) => getAddress(w.account.address)), PERIODS],
     { value: DEPOSIT },
   );
   const deployGas = await gasOf(deploymentTransaction.hash);
@@ -106,16 +109,23 @@ async function runOnce(n: number) {
   const price = await auction.read.winningPrice();
   const settleGas = await gasOf(await auction.write.settle({ account: wallets[w].account, value: price }));
   const finalizeGas = await gasOf(await auction.write.finalize({ account: seller.account }));
+  // Every party collects its payout (losers: deposit; seller: deposit + price; winner: deposit).
+  const withdrawGas: bigint[] = [];
+  for (const acct of [seller, ...wallets]) {
+    withdrawGas.push(await gasOf(await auction.write.withdraw({ account: acct.account })));
+  }
+  const withdraw = stats(withdrawGas);
 
   const add = stats(addGas);
   const first = stats(submitFirst);
   const middle = submitMiddle.length ? stats(submitMiddle) : undefined;
   const closing = stats(submitClosing);
   const allSubmits = stats([...submitFirst, ...submitMiddle, ...submitClosing]);
-  const total = deployGas + add.total + allSubmits.total + declareGas + settleGas + finalizeGas;
+  const total = deployGas + add.total + allSubmits.total + declareGas + settleGas + finalizeGas + withdraw.total;
 
   return {
-    n, deployGas, add, addCalldata, submitCalldata, first, middle, closing, allSubmits, declareGas, settleGas, finalizeGas, total,
+    n, deployGas, add, addCalldata, submitCalldata, first, middle, closing, allSubmits, declareGas, settleGas, finalizeGas,
+    withdraw, total,
     perBidderRounds: allSubmits.total / BigInt(n),
   };
 }
@@ -138,10 +148,10 @@ async function main() {
   lines.push("Bids are deterministic per n; gas does not depend on the bid values beyond a few hundred gas.", "");
 
   lines.push("## Per call", "");
-  lines.push("| n | deploy | addBidder (avg) | submit: first in round | submit: middle | submit: closes round | submit: avg | declareWinner | settle | finalize |");
-  lines.push("|---|---|---|---|---|---|---|---|---|---|");
+  lines.push("| n | deploy | addBidder (avg) | submit: first in round | submit: middle | submit: closes round | submit: avg | declareWinner | settle | finalize | withdraw (avg) |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
   for (const r of rows) {
-    lines.push(`| ${r.n} | ${fmt(r.deployGas)} | ${fmt(r.add.avg)} | ${fmt(r.first.avg)} | ${r.middle ? fmt(r.middle.avg) : "–"} | ${fmt(r.closing.avg)} | ${fmt(r.allSubmits.avg)} | ${fmt(r.declareGas)} | ${fmt(r.settleGas)} | ${fmt(r.finalizeGas)} |`);
+    lines.push(`| ${r.n} | ${fmt(r.deployGas)} | ${fmt(r.add.avg)} | ${fmt(r.first.avg)} | ${r.middle ? fmt(r.middle.avg) : "–"} | ${fmt(r.closing.avg)} | ${fmt(r.allSubmits.avg)} | ${fmt(r.declareGas)} | ${fmt(r.settleGas)} | ${fmt(r.finalizeGas)} | ${fmt(r.withdraw.avg)} |`);
   }
 
   lines.push("", "## Totals", "");
@@ -155,7 +165,8 @@ async function main() {
   lines.push(`- Calldata: addBidder ${fmt(rows[0].addCalldata)} bytes (ε, X, R, b_i0, π_key ×(c+1), π_bit ×c); submitCryptogram ${fmt(rows[0].submitCalldata)} bytes (b_ij, ε_ij, π_ij).`);
   lines.push("- addBidder verifies c + 1 key proofs (2 equations each, 3 at j = 0) and c bit proofs (4 equations); submitCryptogram verifies one 1-out-of-3 round proof (16 equations). Each equation is one 2-term G1MSM.");
   lines.push("- submitCryptogram costs depend on the position within a round, not on the bid: the first submitter writes roundSum into empty storage (4 slots, zero → non-zero); the closing submitter computes T_j and deletes roundSum, whose storage refund makes it cheaper than a middle submission even though it does more work (and in round c it also computes the winning price).");
-  lines.push("- settle refunds n − 1 losing deposits in one transaction, so it grows linearly with n.");
+  lines.push("- settle credits n − 1 losing deposits in one transaction (one storage write each), so it grows linearly with n. Payouts are collected with withdraw (n + 1 calls, included in the whole-auction total).");
+  lines.push("- Deadlines (registration, round, reveal, π_lose window, settle) are set but never reached here; timeouts, proveLoss and slashing are not part of the happy path.");
   const minOf = (xs: bigint[]) => xs.reduce((a, b) => (b < a ? b : a));
   const maxOf = (xs: bigint[]) => xs.reduce((a, b) => (b > a ? b : a));
   lines.push(`- Range over all runs: addBidder ${fmt(minOf(rows.map((r) => r.add.min)))}–${fmt(maxOf(rows.map((r) => r.add.max)))}, ` +

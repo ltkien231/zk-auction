@@ -1,14 +1,22 @@
-import { loadFixture } from "@nomicfoundation/hardhat-toolbox-viem/network-helpers";
+import { loadFixture, time } from "@nomicfoundation/hardhat-toolbox-viem/network-helpers";
 import { expect } from "chai";
 import hre from "hardhat";
 import { encodeAbiParameters, getAddress, keccak256, parseEther } from "viem";
 import {
-  Bidder, BIT_LENGTH, G_POINT, RegistrationViem, computeY, pointToViem, randomScalar, viemToPoint,
+  Bidder, BIT_LENGTH, G_POINT, RegistrationViem, TAGS, computeY, loseBranches, pointToViem, proveOr, randomScalar,
+  viemToPoint,
 } from "../utils";
 
 const G_VIEM  = pointToViem(G_POINT);
 const DEPOSIT = parseEther("1");
 const c       = BIT_LENGTH;
+
+/** Every phase lasts 15 minutes in the tests (real deployments need different lengths per phase). */
+const PERIOD  = 15 * 60;
+const PERIODS = {
+  registration: BigInt(PERIOD), round: BigInt(PERIOD), reveal: BigInt(PERIOD),
+  lose: BigInt(PERIOD), settle: BigInt(PERIOD),
+};
 
 const BIDS     = [583, 324, 903, 785];       // max 903, unique winner (index 2)
 const TIE_BIDS = [12000, 7, 12000, 500];     // tie between index 0 and 2
@@ -32,7 +40,7 @@ async function deploy(nBidders: number) {
   const [seller, ...rest] = await hre.viem.getWalletClients();
   const wallets   = rest.slice(0, nBidders);
   const whitelist = wallets.map((w) => getAddress(w.account.address));
-  const auction   = await hre.viem.deployContract("Auction", [whitelist], { value: DEPOSIT });
+  const auction   = await hre.viem.deployContract("Auction", [whitelist, PERIODS], { value: DEPOSIT });
   const publicClient = await hre.viem.getPublicClient();
   return { auction, seller, wallets, publicClient };
 }
@@ -100,6 +108,30 @@ const registeredFixture = () => setup(BIDS);
 async function finishedFixture() { const ctx = await setup(BIDS); await runRounds(ctx); return ctx; }
 async function tieFixture()      { const ctx = await setup(TIE_BIDS); await runRounds(ctx); return ctx; }
 
+type Wallet = Ctx["wallets"][number];
+
+/** Withdraw everything credited to each wallet; returns the total withdrawn. */
+async function withdrawAll(ctx: Pick<Ctx, "auction">, wallets: Wallet[]) {
+  let total = 0n;
+  for (const w of wallets) {
+    const amount = await ctx.auction.read.owed([w.account.address]);
+    if (amount > 0n) await ctx.auction.write.withdraw({ account: w.account });
+    total += amount;
+  }
+  return total;
+}
+
+/** Deposit plus an equal share of the slashed deposits, as _endAfterTimeout computes it. */
+const refundWithShare = (nBlamed: number, nNotBlamed: number) =>
+  DEPOSIT + (BigInt(nBlamed) * DEPOSIT) / BigInt(nNotBlamed);
+
+/** π_lose arguments for bidder k, read from the contract. */
+async function loseProof(ctx: Ctx, k: number) {
+  const jStar = Number(await ctx.auction.read.lastDeciding());
+  const col = (await ctx.auction.read.getXColumn([BigInt(jStar)])).map(viemToPoint);
+  return ctx.bidders[k].proveLoss(jStar, col);
+}
+
 const bitsOf = (p: number) => [1, ...p.toString(2).padStart(c, "0").split("").map(Number)];
 const winnerOf = (bids: number[]) => bids.indexOf(Math.max(...bids));
 
@@ -122,20 +154,20 @@ describe("Auction", function () {
 
     it("rejects a deploy without deposit or with fewer than 2 bidders", async function () {
       const [, a, b] = await hre.viem.getWalletClients();
-      await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address]]))
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address], PERIODS]))
         .to.be.rejectedWith("Seller must deposit");
-      await expect(hre.viem.deployContract("Auction", [[a.account.address]], { value: DEPOSIT }))
+      await expect(hre.viem.deployContract("Auction", [[a.account.address], PERIODS], { value: DEPOSIT }))
         .to.be.rejectedWith("Need at least 2 bidders");
     });
 
     it("rejects a whitelist with a zero address, a duplicate, or the seller", async function () {
       const [seller, a, b] = await hre.viem.getWalletClients();
       const zero = "0x0000000000000000000000000000000000000000";
-      await expect(hre.viem.deployContract("Auction", [[a.account.address, zero]], { value: DEPOSIT }))
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, zero], PERIODS], { value: DEPOSIT }))
         .to.be.rejectedWith("Zero address in whitelist");
-      await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address, a.account.address]], { value: DEPOSIT }))
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address, a.account.address], PERIODS], { value: DEPOSIT }))
         .to.be.rejectedWith("Duplicate in whitelist");
-      await expect(hre.viem.deployContract("Auction", [[a.account.address, seller.account.address]], { value: DEPOSIT }))
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, seller.account.address], PERIODS], { value: DEPOSIT }))
         .to.be.rejectedWith("Seller cannot bid");
     });
   });
@@ -362,6 +394,7 @@ describe("Auction", function () {
 
       await ctx.auction.write.settle({ account: ctx.wallets[w].account, value: BigInt(max) });
       await ctx.auction.write.finalize();
+      await withdrawAll(ctx, [ctx.seller, ...ctx.wallets]);
       expect(await ctx.publicClient.getBalance({ address: ctx.auction.address })).to.equal(0n);
     });
   });
@@ -387,31 +420,201 @@ describe("Auction", function () {
         .to.be.rejectedWith("Must pay winning price");
     });
 
-    it("refunds losers, pays the seller, returns deposits", async function () {
-      const { auction, wallets, seller, publicClient, w, price } = await loadFixture(declaredFixture);
-      const balance = (addr: `0x${string}`) => publicClient.getBalance({ address: addr });
+    it("refunds losers, pays the seller, returns deposits (via withdraw)", async function () {
+      const ctx = await loadFixture(declaredFixture);
+      const { auction, wallets, seller, publicClient, w, price } = ctx;
+      const owed = (k: Wallet) => auction.read.owed([k.account.address]);
       const losers = wallets.filter((_, k) => k !== w);
 
-      const losersBefore = await Promise.all(losers.map((l) => balance(l.account.address)));
       await auction.write.settle({ account: wallets[w].account, value: price });
-      const losersAfter = await Promise.all(losers.map((l) => balance(l.account.address)));
-      losersAfter.forEach((after, k) => expect(after).to.equal(losersBefore[k] + DEPOSIT));
+      for (const l of losers) expect(await owed(l)).to.equal(DEPOSIT);
+      expect(await owed(wallets[w])).to.equal(0n);
       await expect(auction.write.settle({ account: wallets[w].account, value: price }))
         .to.be.rejectedWith("Already settled");
 
       await expect(auction.write.finalize({ account: wallets[w].account }))
         .to.be.rejectedWith("Only seller can call");
+      await auction.write.finalize();
+      expect(await owed(seller)).to.equal(DEPOSIT + price);
+      expect(await owed(wallets[w])).to.equal(DEPOSIT);
+      expect(await auction.read.auctionEnded()).to.be.true;
 
-      const sellerBefore = await balance(seller.account.address);
-      const winnerBefore = await balance(wallets[w].account.address);
-      const hash = await auction.write.finalize();
+      // withdraw pays exactly the credited amount, once.
+      const before = await publicClient.getBalance({ address: losers[0].account.address });
+      const hash = await auction.write.withdraw({ account: losers[0].account });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       const gas = receipt.gasUsed * receipt.effectiveGasPrice;
+      expect(await publicClient.getBalance({ address: losers[0].account.address })).to.equal(before + DEPOSIT - gas);
+      await expect(auction.write.withdraw({ account: losers[0].account })).to.be.rejectedWith("Nothing to withdraw");
 
-      expect(await balance(seller.account.address)).to.equal(sellerBefore + DEPOSIT + price - gas);
-      expect(await balance(wallets[w].account.address)).to.equal(winnerBefore + DEPOSIT);
+      await withdrawAll(ctx, [seller, ...wallets]);
       expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
+    });
+  });
+  // ─── Deadlines and timeouts (E1–E3) ────────────────────────────────────────
+
+  describe("Deadlines and timeouts", function () {
+    it("registration: rejects late registration; the timeout refunds everyone", async function () {
+      const d = await deploy(3);
+      const { auction, wallets, seller, publicClient } = d;
+      const v = await bidderFor(d, 5, 0);
+      await auction.write.addBidder(regArgs(v.registration), { account: wallets[0].account, value: DEPOSIT });
+      await expect(auction.write.timeoutRegistration()).to.be.rejectedWith("Deadline not reached");
+
+      await time.increase(PERIOD + 1);
+      const late = await bidderFor(d, 7, 1);
+      await expect(auction.write.addBidder(regArgs(late.registration), { account: wallets[1].account, value: DEPOSIT }))
+        .to.be.rejectedWith("Registration deadline passed");
+
+      await auction.write.timeoutRegistration();
       expect(await auction.read.auctionEnded()).to.be.true;
+      expect(await auction.read.owed([wallets[0].account.address])).to.equal(DEPOSIT);
+      expect(await auction.read.owed([seller.account.address])).to.equal(DEPOSIT);
+      await withdrawAll(d, [seller, ...wallets]);
+      expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
+    });
+
+    it("registration timeout is impossible once all n bidders joined", async function () {
+      const { auction } = await loadFixture(registeredFixture);
+      await time.increase(PERIOD + 1);
+      await expect(auction.write.timeoutRegistration()).to.be.rejectedWith("Registration complete");
+    });
+
+    it("each round gets its own deadline when it opens (deadlines do not add up)", async function () {
+      const ctx = await setup(BIDS);
+      const { auction, wallets } = ctx;
+      expect(await auction.read.roundDeadline()).to.equal(BigInt((await time.latest()) + PERIOD));
+
+      await time.increase(PERIOD - 60); // round 1 closes shortly before its deadline
+      const inp = await roundInputs(ctx, 1);
+      for (let k = 0; k < BIDS.length; k++) {
+        await auction.write.submitCryptogram(submissionArgs(ctx, k, 1, inp), { account: wallets[k].account });
+      }
+      expect(await auction.read.currentRound()).to.equal(2n);
+      expect(await auction.read.roundDeadline()).to.equal(BigInt((await time.latest()) + PERIOD));
+    });
+
+    it("round timeout: slashes bidders without a submission, refunds the others", async function () {
+      const ctx = await setup(BIDS);
+      const { auction, wallets, seller, publicClient } = ctx;
+      const inp = await roundInputs(ctx, 1);
+      const late = submissionArgs(ctx, 3, 1, inp);
+      for (let k = 0; k < 3; k++) {
+        await auction.write.submitCryptogram(submissionArgs(ctx, k, 1, inp), { account: wallets[k].account });
+      }
+      await expect(auction.write.timeoutRound()).to.be.rejectedWith("Deadline not reached");
+
+      await time.increase(PERIOD + 1);
+      await expect(auction.write.submitCryptogram(late, { account: wallets[3].account }))
+        .to.be.rejectedWith("Round deadline passed");
+      await auction.write.timeoutRound({ account: seller.account }); // anyone can call it
+
+      const share = refundWithShare(1, 3);
+      for (let k = 0; k < 3; k++) expect(await auction.read.owed([wallets[k].account.address])).to.equal(share);
+      expect(await auction.read.owed([wallets[3].account.address])).to.equal(0n);
+      expect(await auction.read.owed([seller.account.address])).to.equal(5n * DEPOSIT - 3n * share);
+      await expect(auction.write.submitCryptogram(late, { account: wallets[3].account }))
+        .to.be.rejectedWith("Auction already ended");
+
+      expect(await withdrawAll(ctx, [seller, ...wallets])).to.equal(5n * DEPOSIT);
+      expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
+    });
+
+    it("reveal: declareWinner only until the reveal deadline, π_lose only in the loss window", async function () {
+      const ctx = await loadFixture(finishedFixture);
+      const { auction, wallets, bidders, bids } = ctx;
+      const w = winnerOf(bids);
+      const losers = [0, 1, 3];
+      const jStar = Number(await auction.read.lastDeciding());
+
+      await expect(auction.write.proveLoss([await loseProof(ctx, 0)], { account: wallets[0].account }))
+        .to.be.rejectedWith("Loss window not open");
+      await time.increase(PERIOD + 1);
+      await expect(auction.write.declareWinner([bidders[w].reveal(jStar)], { account: wallets[w].account }))
+        .to.be.rejectedWith("Reveal deadline passed");
+
+      // The winner cannot prove a loss: the client refuses, and a proof with its real x_ij* fails.
+      const col = (await auction.read.getXColumn([BigInt(jStar)])).map(viemToPoint);
+      expect(() => bidders[w].proveLoss(jStar, col)).to.throw("A winner cannot prove a loss");
+      const v = bidders[w] as any;
+      const forged = proveOr(TAGS.LOSE, v.context, jStar, 0,
+        loseBranches(v.reg.X[jStar], computeY(col, w), v.b[jStar]), 0, [v.secret.x[jStar]]);
+      await expect(auction.write.proveLoss([forged], { account: wallets[w].account }))
+        .to.be.rejectedWith("Invalid loss proof");
+
+      // A loss proof is bound to its bidder.
+      await expect(auction.write.proveLoss([await loseProof(ctx, 0)], { account: wallets[1].account }))
+        .to.be.rejectedWith("Invalid loss proof");
+
+      for (const k of losers) {
+        await auction.write.proveLoss([await loseProof(ctx, k)], { account: wallets[k].account });
+        expect(await auction.read.lost([BigInt(k)])).to.be.true;
+      }
+      await expect(auction.write.proveLoss([await loseProof(ctx, 0)], { account: wallets[0].account }))
+        .to.be.rejectedWith("Loss already proved");
+
+      await time.increase(PERIOD);
+      await expect(auction.write.proveLoss([await loseProof(ctx, 0)], { account: wallets[0].account }))
+        .to.be.rejectedWith("Loss window closed");
+    });
+
+    it("reveal timeout: slashes the silent winner and any loser without π_lose", async function () {
+      const ctx = await loadFixture(finishedFixture);
+      const { auction, wallets, seller, publicClient, bids } = ctx;
+      const w = winnerOf(bids);       // index 2
+      const provers = [0, 1];         // bidder 3 loses but stays silent too
+
+      await time.increase(PERIOD + 1);
+      for (const k of provers) {
+        await auction.write.proveLoss([await loseProof(ctx, k)], { account: wallets[k].account });
+      }
+      await expect(auction.write.timeoutReveal()).to.be.rejectedWith("Deadline not reached");
+
+      await time.increase(PERIOD);
+      await auction.write.timeoutReveal();
+      const share = refundWithShare(2, 2);
+      for (const k of provers) expect(await auction.read.owed([wallets[k].account.address])).to.equal(share);
+      expect(await auction.read.owed([wallets[w].account.address])).to.equal(0n);
+      expect(await auction.read.owed([wallets[3].account.address])).to.equal(0n);
+      expect(await auction.read.owed([seller.account.address])).to.equal(DEPOSIT);
+
+      expect(await withdrawAll(ctx, [seller, ...wallets])).to.equal(5n * DEPOSIT);
+      expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
+    });
+
+    it("no reveal timeout once a winner is declared", async function () {
+      const { auction, wallets, bidders, bids } = await loadFixture(finishedFixture);
+      const w = winnerOf(bids);
+      const jStar = Number(await auction.read.lastDeciding());
+      await auction.write.declareWinner([bidders[w].reveal(jStar)], { account: wallets[w].account });
+      await time.increase(2 * PERIOD + 1);
+      await expect(auction.write.timeoutReveal()).to.be.rejectedWith("Winner already declared");
+    });
+
+    it("settle timeout: the winner who does not pay is slashed", async function () {
+      const ctx = await loadFixture(finishedFixture);
+      const { auction, wallets, seller, publicClient, bidders, bids } = ctx;
+      const w = winnerOf(bids);
+      const jStar = Number(await auction.read.lastDeciding());
+      await auction.write.declareWinner([bidders[w].reveal(jStar)], { account: wallets[w].account });
+      expect(await auction.read.settleDeadline()).to.equal(BigInt((await time.latest()) + PERIOD));
+      await expect(auction.write.timeoutSettle()).to.be.rejectedWith("Deadline not reached");
+
+      await time.increase(PERIOD + 1);
+      const price = await auction.read.winningPrice();
+      await expect(auction.write.settle({ account: wallets[w].account, value: price }))
+        .to.be.rejectedWith("Settle deadline passed");
+      await auction.write.timeoutSettle();
+
+      const share = refundWithShare(1, 3);
+      for (let k = 0; k < wallets.length; k++) {
+        expect(await auction.read.owed([wallets[k].account.address])).to.equal(k === w ? 0n : share);
+      }
+      expect(await auction.read.owed([seller.account.address])).to.equal(5n * DEPOSIT - 3n * share);
+      await expect(auction.write.finalize()).to.be.rejectedWith("Auction already ended");
+
+      expect(await withdrawAll(ctx, [seller, ...wallets])).to.equal(5n * DEPOSIT);
+      expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
     });
   });
 });

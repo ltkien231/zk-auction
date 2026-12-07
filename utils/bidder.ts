@@ -4,7 +4,7 @@ import {
   BidderSecret, BidderRegistration, Epsilon, computeRound, computeY, createBidder, prevDecidingPosition,
 } from "./protocol";
 import {
-  OrProof, ProofContext, TAGS, bitBranches, keyBranches, proveOr, roundBranches, roundBranchIndex,
+  OrProof, ProofContext, TAGS, bitBranches, keyBranches, loseBranches, proveOr, roundBranches, roundBranchIndex,
 } from "./nizk";
 
 /** Viem-encoded ε_ij = (E_ij, A_ij, B_ij). */
@@ -189,6 +189,24 @@ export class Bidder {
     if (this.d.length !== this.c + 1) throw new Error("Auction rounds not finished");
     if (!this.isWinner(jStar)) throw new Error("Not a winner at the last deciding position");
     return this.secret.r[jStar];
+  }
+
+  /**
+   * π_lose for proveLoss: b_ij* is a 0-cryptogram. Only after the rounds; throws for a winner
+   * (d_ij* = 1), whose proof would fail on-chain.
+   * @param jStar  last deciding position (contract: lastDeciding)
+   * @param XjStar X_kj* of every bidder k, in registration order (contract: getXColumn(jStar))
+   */
+  proveLoss(jStar: number, XjStar: readonly PointLike[]): OrProof {
+    if (this.d.length !== this.c + 1) throw new Error("Auction rounds not finished");
+    if (this.isWinner(jStar)) throw new Error("A winner cannot prove a loss");
+    const i = this.index;
+    const col = XjStar.map(toPoint);
+    if (col.length <= i || !col[i].equals(this.reg.X[jStar])) {
+      throw new Error(`XjStar[${i}] is not this bidder's X_ij*`);
+    }
+    const branches = loseBranches(this.reg.X[jStar], computeY(col, i), this.b[jStar]);
+    return proveOr(TAGS.LOSE, this.context, jStar, 0, branches, 0, [this.secret.x[jStar]]);
   }
 
   /** Copy of the submitted d_ij history (d[0] = 1). For tests only; reveals the bidder's race status. */

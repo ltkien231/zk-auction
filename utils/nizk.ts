@@ -2,8 +2,8 @@
  * NIZK proofs (Fiat-Shamir) for the auction: generic OR-of-AND discrete-log equality proofs
  * (CDS composition of Chaum-Pedersen / Schnorr), plus the statement builders.
  *
- * Mirrors contracts/NIZK.sol (verifier) and the _keyBranches / _bitBranches / _roundBranches
- * builders in contracts/Auction.sol. Branch order, equation order and the hash encoding must
+ * Mirrors contracts/NIZK.sol (verifier) and the _keyBranches / _bitBranches / _roundBranches /
+ * _loseBranches builders in contracts/Auction.sol. Branch order, equation order and the hash encoding must
  * stay identical on both sides.
  *
  * A statement is a list of branches; a branch is a list of equations `pub = w·base` over the
@@ -31,6 +31,7 @@ export const TAGS = {
   KEY: keccak256(toBytes("KEY")),
   BIT: keccak256(toBytes("BIT")),
   ROUND: keccak256(toBytes("ROUND")),
+  LOSE: keccak256(toBytes("LOSE")),
 } as const;
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -191,3 +192,11 @@ export function roundBranches(s: RoundStatement): Branch[] {
 
 /** Which branch of π_ij is real, from p_ij and d_i(←j). */
 export const roundBranchIndex = (pBit: number, dPrev: number): number => (dPrev === 0 ? 2 : pBit === 1 ? 0 : 1);
+
+/**
+ * π_lose at the last deciding position j*: X_j* = x·G ∧ b_j* = x·Y_j*. Witness x_ij*.
+ * Shows that b_ij* is a 0-cryptogram (d_ij* = 0); only a loser can prove it.
+ */
+export function loseBranches(X: G1Point, Y: G1Point, b: G1Point): Branch[] {
+  return [[{ base: G_POINT, pub: X, w: 0 }, { base: Y, pub: b, w: 0 }]];
+}
