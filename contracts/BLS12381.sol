@@ -79,6 +79,17 @@ library BLS12381 {
         }
     }
 
+    /// @dev Standard BLS12-381 G1 generator, in the EIP-2537 encoding.
+    bytes32 private constant G_X_A = 0x0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0f;
+    bytes32 private constant G_X_B = 0xc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb;
+    bytes32 private constant G_Y_A = 0x0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4;
+    bytes32 private constant G_Y_B = 0xfcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1;
+
+    /// @notice The standard G1 generator G (built from constants; no storage read).
+    function generator() internal pure returns (G1Point memory) {
+        return G1Point(G_X_A, G_X_B, G_Y_A, G_Y_B);
+    }
+
     /// @dev Base field modulus p, split as the EIP-2537 encoding: top 16 bytes / low 32 bytes.
     uint256 private constant P_HI = 0x1a0111ea397fe69a4b1ba7b6434bacd7;
     uint256 private constant P_LO = 0x64774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;

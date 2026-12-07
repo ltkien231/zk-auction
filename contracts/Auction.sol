@@ -28,11 +28,6 @@ contract Auction {
     /// @notice Bid bit-length c
     uint16 public constant BIT_LENGTH = 16;
 
-    // ============ Public Parameters ============
-
-    /// @notice Standard BLS12-381 G1 generator
-    BLS12381.G1Point public G_POINT;
-
     // ============ Participants ============
 
     address public seller;
@@ -72,8 +67,10 @@ contract Auction {
     /// @notice ← : last deciding position so far (largest k < currentRound with T_k = 1).
     ///         After all rounds this is j*.
     uint256 public lastDeciding;
-    /// @notice submitted[j][i]: bidder i has submitted b_ij
-    mapping(uint256 => mapping(uint256 => bool)) public submitted;
+    /// @notice lastRound[i]: latest round in which bidder i submitted (0 = none yet). Rounds only
+    ///         increase, so "submitted in round j" is lastRound[i] >= j. After round 1 every write
+    ///         overwrites a non-zero slot (5k gas instead of 22.1k for a fresh slot per round).
+    mapping(uint256 => uint256) public lastRound;
     uint256 public roundCount;
     BLS12381.G1Point internal roundSum; // starts at (0,0,0,0) = point at infinity
 
@@ -114,16 +111,15 @@ contract Auction {
 
     /**
      * @param _whitelist  Addresses allowed to bid; n = _whitelist.length.
-     * @param _gPoint     BLS12-381 G1 generator G.
+     *         The generator G is the fixed standard generator (BLS12381.generator()).
      */
-    constructor(address[] memory _whitelist, BLS12381.G1Point memory _gPoint) payable {
+    constructor(address[] memory _whitelist) payable {
         require(msg.value > 0, "Seller must deposit");
         require(_whitelist.length >= 2, "Need at least 2 bidders");
 
         seller  = msg.sender;
         deposit = msg.value;
         n       = _whitelist.length;
-        G_POINT = _gPoint;
 
         for (uint256 k = 0; k < _whitelist.length; k++) {
             whitelisted[_whitelist[k]] = true;
@@ -227,14 +223,14 @@ contract Auction {
         require(_j == currentRound, "Wrong round");
 
         uint256 i = bidderIndex[msg.sender];
-        require(!submitted[_j][i], "Already submitted");
+        require(lastRound[i] < _j, "Already submitted");
         require(keccak256(abi.encode(_epsilon)) == epsilonHash[i][_j], "Commitment mismatch");
         require(
             NIZK.verify(NIZK.TAG_ROUND, msg.sender, _j, lastDeciding, _roundBranches(i, _j, lastDeciding, _b, _epsilon), _proof),
             "Invalid round proof"
         );
 
-        submitted[_j][i] = true;
+        lastRound[i] = _j;
         b[i][_j] = _b;
         roundSum = BLS12381.add(roundSum, _b);
         roundCount += 1;
@@ -273,8 +269,7 @@ contract Auction {
         require(jStar > 0, "No deciding position");
 
         uint256 i = bidderIndex[msg.sender];
-        BLS12381.G1Point memory g = G_POINT;
-        require(BLS12381.eq(BLS12381.scalarMul(g, _r), R[i][jStar]), "Invalid reveal");
+        require(BLS12381.eq(BLS12381.scalarMul(BLS12381.generator(), _r), R[i][jStar]), "Invalid reveal");
         require(BLS12381.eq(BLS12381.scalarMul(X[i][jStar], _r), b[i][jStar]), "Invalid reveal");
 
         winner = msg.sender;
@@ -322,6 +317,14 @@ contract Auction {
 
     // ============ Views ============
 
+    /// @notice The generator G (standard BLS12-381 G1 generator).
+    function G_POINT() external pure returns (BLS12381.G1Point memory) { return BLS12381.generator(); }
+
+    /// @notice True if bidder i has submitted b_ij for round j.
+    function submitted(uint256 _j, uint256 _i) external view returns (bool) {
+        return _j >= 1 && lastRound[_i] >= _j;
+    }
+
     /// @notice X_kj of every registered bidder k for a fixed j (what a bidder needs for Y_ij).
     function getXColumn(uint256 _j) external view returns (BLS12381.G1Point[] memory col) {
         uint256 total = joinedList.length;
@@ -362,7 +365,7 @@ contract Auction {
         BLS12381.G1Point memory Rj,
         BLS12381.G1Point memory b0
     ) private view returns (NIZK.Eq[][] memory br) {
-        BLS12381.G1Point memory g = G_POINT;
+        BLS12381.G1Point memory g = BLS12381.generator();
         br = new NIZK.Eq[][](1);
         br[0] = new NIZK.Eq[](j == 0 ? 3 : 2);
         br[0][0] = _eq(g, Xj, 0);
@@ -372,7 +375,7 @@ contract Auction {
 
     /// @dev π_bit: [A = α·G ∧ E = α·B] ∨ [A = α·G ∧ E − G = α·B]. Witness α.
     function _bitBranches(Epsilon memory eps) private view returns (NIZK.Eq[][] memory br) {
-        BLS12381.G1Point memory g = G_POINT;
+        BLS12381.G1Point memory g = BLS12381.generator();
         br = new NIZK.Eq[][](2);
         br[0] = new NIZK.Eq[](2);
         br[0][0] = _eq(g, eps.A, 0);
@@ -393,7 +396,7 @@ contract Auction {
         BLS12381.G1Point memory bj,
         Epsilon memory eps
     ) private view returns (NIZK.Eq[][] memory br) {
-        BLS12381.G1Point memory g  = G_POINT;
+        BLS12381.G1Point memory g  = BLS12381.generator();
         BLS12381.G1Point memory Xj = X[i][j];
         BLS12381.G1Point memory Yj = getY(i, j);
         BLS12381.G1Point memory Xp = X[i][p];
