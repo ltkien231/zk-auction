@@ -15,7 +15,7 @@ export type RegistrationViem = {
   epsilon: EpsilonViem[];  // ε_ij at index j − 1, j ∈ [1, c]
   X: G1PointViem[];        // X_ij at index j, j ∈ [0, c]
   R: G1PointViem[];        // R_ij at index j, j ∈ [0, c]
-  b0: G1PointViem;         // virtual 1-cryptogram b_i0
+  b0: G1PointViem;         // virtual 0-cryptogram b_i0 (d_i0 = 0)
   keyProofs: OrProof[];    // π_key at index j, j ∈ [0, c] (j = 0 includes π_0)
   bitProofs: OrProof[];    // π_bit at index j − 1, j ∈ [1, c]
 };
@@ -46,8 +46,8 @@ export class Bidder {
   readonly c: number;
   private readonly secret: BidderSecret;
   private readonly reg: BidderRegistration;
-  /** d_ij submitted so far, at index j; d[0] = 1 (virtual position). */
-  private readonly d: number[] = [1];
+  /** d_ij submitted so far, at index j; d[0] = 0 (virtual position: in the race). */
+  private readonly d: number[] = [0];
   /** b_ij submitted so far, at index j; b[0] = b_i0. */
   private readonly b: G1Point[];
   private _i: number | undefined;
@@ -55,7 +55,7 @@ export class Bidder {
   private _registration: RegistrationViem | undefined;
 
   /**
-   * @param p  bid, integer in [1, 2^c − 1]
+   * @param p  bid, integer in [1, 2^c − 2] (reverse auction: the lowest bid wins)
    * @param c  bid bit-length (defaults to BIT_LENGTH)
    */
   constructor(p: number, c: number = BIT_LENGTH) {
@@ -133,13 +133,13 @@ export class Bidder {
    * @param j   bit position, j ∈ [1, c]
    * @param Xj  X_kj of every bidder k, in registration order (contract: getXColumn(j))
    * @param Xp  X_kp of every bidder k for p = ←j (contract: getXColumn(lastDeciding))
-   * @param T   winning-bit history T_0 … T_{j−1}, with T_0 = 1
+   * @param T   winning-bit history T_0 … T_{j−1}, with T_0 = 0
    * Pass decoded points when calling for many bidders, to decode each column once.
    */
   roundPoints(j: number, Xj: readonly PointLike[], Xp: readonly PointLike[], T: readonly number[]): RoundSubmission {
     if (j < 1 || j > this.c) throw new Error(`Bit position ${j} outside [1, ${this.c}]`);
     if (this.d.length !== j) throw new Error(`Round ${j} out of order: expected round ${this.d.length}`);
-    if (T[0] !== 1) throw new Error("T[0] must be 1 (virtual deciding position)");
+    if (T[0] !== 0) throw new Error("T[0] must be 0 (virtual deciding position)");
     if (T.length < j) throw new Error(`T history must contain T_0 … T_${j - 1}`);
     const i = this.index;
     const ctx = this.context;
@@ -179,9 +179,9 @@ export class Bidder {
 
   // ─── Phase 4: winner reveal ───────────────────────────────────────────────
 
-  /** True if this bidder submitted a 1-cryptogram at jStar, i.e. holds the winning bid. */
+  /** True if this bidder submitted a 0-cryptogram at jStar, i.e. holds the winning (lowest) bid. */
   isWinner(jStar: number): boolean {
-    return this.d[jStar] === 1;
+    return this.d[jStar] === 0;
   }
 
   /** r_ij* for declareWinner. Throws if this bidder did not win (the reveal would fail on-chain). */
@@ -192,8 +192,8 @@ export class Bidder {
   }
 
   /**
-   * π_lose for proveLoss: b_ij* is a 0-cryptogram. Only after the rounds; throws for a winner
-   * (d_ij* = 1), whose proof would fail on-chain.
+   * π_lose for proveLoss: b_ij* is a 1-cryptogram. Only after the rounds; throws for a winner
+   * (d_ij* = 0), whose proof would fail on-chain.
    * @param jStar  last deciding position (contract: lastDeciding)
    * @param XjStar X_kj* of every bidder k, in registration order (contract: getXColumn(jStar))
    */
@@ -209,7 +209,7 @@ export class Bidder {
     return proveOr(TAGS.LOSE, this.context, jStar, 0, branches, 0, [this.secret.x[jStar]]);
   }
 
-  /** Copy of the submitted d_ij history (d[0] = 1). For tests only; reveals the bidder's race status. */
+  /** Copy of the submitted d_ij history (d[0] = 0). For tests only; reveals the bidder's race status. */
   get dHistory(): readonly number[] {
     return [...this.d];
   }

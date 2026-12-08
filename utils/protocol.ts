@@ -1,5 +1,13 @@
 /**
- * Core protocol functions for the forward auction (max), Stage-2-only, without NIZK proofs.
+ * Core protocol functions for the reverse auction (min: the lowest bid wins), Stage-2-only,
+ * without NIZK proofs.
+ *
+ * Reverse auction (as in SBRAC): d_ij = p_ij ∨ d_i(←j), with d_i0 = 0 (everyone starts in the
+ * race); d_ij = 0 iff V_i is still in the race and its bit is 0.
+ *   - d_ij = 0: 0-cryptogram b_ij = x_ij·R_ij (does not cancel)
+ *   - d_ij = 1: 1-cryptogram b_ij = x_ij·Y_ij (cancels in the sum)
+ * So Σ_i b_ij = O iff every d_ij = 1, and the AV-net computes T_j = AND_i d_ij, which is bit j of
+ * the winning (lowest) bid. T_j = 0 marks a deciding position; T_0 = 0 (virtual).
  *
  * Everything here is pure: no function mutates its arguments. Bidder state across rounds
  * (the d history) is kept by the Bidder class in bidder.ts.
@@ -34,7 +42,7 @@ export type BidderRegistration = {
   readonly epsilon: readonly Epsilon[]; // ε_ij at index j − 1 (length c)
   readonly X: readonly G1Point[];       // X_ij at index j, j ∈ [0, c]
   readonly R: readonly G1Point[];       // R_ij at index j, j ∈ [0, c]
-  readonly b0: G1Point;                 // virtual 1-cryptogram b_i0 = x_i0·R_i0
+  readonly b0: G1Point;                 // virtual 0-cryptogram b_i0 = x_i0·R_i0 (d_i0 = 0)
 };
 
 /** Largest c for which a bid fits exactly in a JS number. */
@@ -70,34 +78,37 @@ export function computeY(Xj: readonly G1Point[], i: number): G1Point {
   return Y;
 }
 
-/** ←j: largest k < j with T_k = 1 (T[0] = 1, so the result is at least 0). */
+/** ←j: largest k < j with T_k = 0, i.e. the latest deciding position (T[0] = 0, so the result is at least 0). */
 export function prevDecidingPosition(T: readonly number[], j: number): number {
-  for (let k = j - 1; k > 0; k--) if (T[k] === 1) return k;
+  for (let k = j - 1; k > 0; k--) if (T[k] === 0) return k;
   return 0;
 }
 
 /** j*: last deciding position in T_0 … T_{T.length−1}. */
 export const lastDecidingPosition = (T: readonly number[]): number => prevDecidingPosition(T, T.length);
 
-/** d_ij = p_ij ∧ d_i(←j). */
-export const computeD = (pBit: number, dPrev: number): number => pBit & dPrev;
+/** d_ij = p_ij ∨ d_i(←j): 0 iff still in the race and the bit is 0. */
+export const computeD = (pBit: number, dPrev: number): number => pBit | dPrev;
 
-/** b_ij = x_ij·R_ij if d_ij = 1, else x_ij·Y_ij. */
+/** b_ij = x_ij·R_ij (0-cryptogram) if d_ij = 0, else x_ij·Y_ij (1-cryptogram). */
 export function cryptogram(d: number, x: bigint, R: G1Point, Y: G1Point): G1Point {
-  return d === 1 ? scalarMul(R, x) : scalarMul(Y, x);
+  return d === 0 ? scalarMul(R, x) : scalarMul(Y, x);
 }
 
-/** T_j = 0 if Σ_i b_ij = O, else 1. */
+/** T_j = AND_i d_ij: 1 if Σ_i b_ij = O (all 1-cryptograms), else 0. */
 export function tally(bs: readonly G1Point[]): number {
-  return bs.reduce(pointAdd, G_ZERO).equals(G_ZERO) ? 0 : 1;
+  return bs.reduce(pointAdd, G_ZERO).equals(G_ZERO) ? 1 : 0;
 }
 
-/** Winning price from T_1 … T_c (MSB-first; T[0] is ignored). */
+/** Winning (lowest) price from T_1 … T_c (MSB-first; T[0] is ignored). */
 export function bitsToPrice(T: readonly number[]): number {
   let price = 0;
   for (let j = 1; j < T.length; j++) price = price * 2 + T[j];
   return price;
 }
+
+/** Largest allowed bid: a winning bid of 2^c − 1 (all ones) would have no deciding position. */
+export const maxBid = (c: number): number => 2 ** c - 2;
 
 /** Winner reveal check: R_ij* = r·G and b_ij* = r·X_ij*. */
 export function verifyReveal(X: G1Point, R: G1Point, b: G1Point, r: bigint): boolean {
@@ -111,8 +122,8 @@ export function createBidder(p: number, c: number): { secret: BidderSecret; reg:
   if (!Number.isInteger(c) || c < 1 || c > MAX_BIT_LENGTH) {
     throw new Error(`Bit length must be an integer in [1, ${MAX_BIT_LENGTH}], got ${c}`);
   }
-  if (!Number.isInteger(p) || p < 1 || p > 2 ** c - 1) {
-    throw new Error(`Bid must be an integer in [1, 2^${c} - 1], got ${p}`);
+  if (!Number.isInteger(p) || p < 1 || p > maxBid(c)) {
+    throw new Error(`Bid must be an integer in [1, 2^${c} - 2], got ${p}`);
   }
   const pBits = intToBitsMSB(p, c);
   const alpha = pBits.map(() => randomScalar());

@@ -28,7 +28,7 @@ function runWithBidders(bids: number[], c: number) {
 
   // Phase 3: rounds j = 1 … c.
   const b: G1PointViem[][] = board.map((reg) => [reg.b0]);
-  const T = [1];
+  const T = [0];
   for (let j = 1; j <= c; j++) {
     const Xj = board.map((reg) => reg.X[j]);
     const Xp = board.map((reg) => reg.X[prevDecidingPosition(T, j)]);
@@ -59,14 +59,14 @@ describe("Bidder", function () {
     expect(v.registration).to.equal(v.registration);
   });
 
-  it("full auction through viem encoding (contract format) matches max(bids)", function () {
+  it("full auction through viem encoding (contract format) matches min(bids)", function () {
     const bids = [11, 13, 6, 9];
     const { bidders, board, b, T, jStar, price } = runWithBidders(bids, 4);
-    expect(price).to.equal(13);
-    expect(T).to.deep.equal([1, 1, 1, 0, 1]);
+    expect(price).to.equal(6);
+    expect(T).to.deep.equal([0, 0, 1, 1, 0]);
 
     bidders.forEach((v, i) => {
-      if (v.p === 13) {
+      if (v.p === 6) {
         const r = v.reveal(jStar);
         const ok = verifyReveal(
           viemToPoint(board[i].X[jStar]), viemToPoint(board[i].R[jStar]), viemToPoint(b[i][jStar]), r,
@@ -80,16 +80,16 @@ describe("Bidder", function () {
   });
 
   it("tie: every tied bidder can reveal (simulator)", function () {
-    const { bidders, transcript, winners } = runAuction([12, 7, 12], 4);
+    const { bidders, transcript, winners } = runAuction([7, 12, 7], 4);
     expect(bidders.filter((v) => v.isWinner(transcript.jStar)).map((v) => v.index)).to.deep.equal([0, 2]);
     expect(winners).to.deep.equal([0, 2]);
   });
 
   it("random auction, c = 16, n = 4 (simulator, proofs verified)", function () {
-    const bids = Array.from({ length: 4 }, () => 1 + Math.floor(Math.random() * 65535));
+    const bids = Array.from({ length: 4 }, () => 1 + Math.floor(Math.random() * 65534));
     const { bidders, transcript } = runAuction(bids, 16);
     const price = transcript.winningPrice;
-    expect(price).to.equal(Math.max(...bids));
+    expect(price).to.equal(Math.min(...bids));
     bidders.forEach((v) => expect(v.isWinner(transcript.jStar)).to.equal(v.p === price));
   });
 
@@ -113,27 +113,27 @@ describe("Bidder", function () {
     it("rejects a round before the index is set", function () {
       const v = makeBidder(3, 4);
       const X1 = [v.registrationPoints.X[1]], X0 = [v.registrationPoints.X[0]];
-      expect(() => v.round(1, X1, X0, [1])).to.throw("Index not set");
+      expect(() => v.round(1, X1, X0, [0])).to.throw("Index not set");
     });
 
     it("rejects rounds out of order", function () {
       const { v, col } = pair();
-      expect(() => v.round(2, col(2), col(0), [1, 0])).to.throw("out of order");
-      v.round(1, col(1), col(0), [1]);
-      expect(() => v.round(1, col(1), col(0), [1])).to.throw("out of order");
+      expect(() => v.round(2, col(2), col(0), [0, 1])).to.throw("out of order");
+      v.round(1, col(1), col(0), [0]);
+      expect(() => v.round(1, col(1), col(0), [0])).to.throw("out of order");
     });
 
-    it("rejects a T history without T_0 = 1 or too short", function () {
+    it("rejects a T history without T_0 = 0 or too short", function () {
       const { v, col } = pair();
-      expect(() => v.round(1, col(1), col(0), [0])).to.throw("T[0]");
-      v.round(1, col(1), col(0), [1]);
-      expect(() => v.round(2, col(2), col(0), [1])).to.throw("T history");
+      expect(() => v.round(1, col(1), col(0), [1])).to.throw("T[0]");
+      v.round(1, col(1), col(0), [0]);
+      expect(() => v.round(2, col(2), col(0), [0])).to.throw("T history");
     });
 
     it("rejects columns that do not contain the bidder's own keys", function () {
       const { v, col } = pair();
-      expect(() => v.round(1, col(2), col(0), [1])).to.throw("X_ij");
-      expect(() => v.round(1, col(1), col(1), [1])).to.throw("←j");
+      expect(() => v.round(1, col(2), col(0), [0])).to.throw("X_ij");
+      expect(() => v.round(1, col(1), col(1), [0])).to.throw("←j");
     });
 
     it("rejects reveal before all rounds are done", function () {

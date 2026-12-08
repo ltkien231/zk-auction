@@ -103,8 +103,8 @@ describe("NIZK", function () {
      * Returns the statement for any claimed cryptogram and A's witnesses.
      */
     function scenario(pj: number, dPrev: number) {
-      const A = createBidder(pj === 1 ? 3 : 2, 2); // bits [1, pj]
-      const B = createBidder(3, 2);
+      const A = createBidder(pj === 1 ? 1 : 2, 2); // bits [0, 1] or [1, 0]: p_A2 = pj
+      const B = createBidder(1, 2);
       const j = 2, p = 1;
       const col = (k: number) => [A.reg.X[k], B.reg.X[k]];
       const Yj = computeY(col(j), 0), Yp = computeY(col(p), 0);
@@ -126,62 +126,62 @@ describe("NIZK", function () {
     it("accepts each honest case (branch from p_ij and d_i(←j))", function () {
       for (const [pj, dPrev] of [[1, 1], [0, 1], [0, 0], [1, 0]]) {
         const s = scenario(pj, dPrev);
-        const d = pj & dPrev;
+        const d = pj | dPrev; // reverse auction: d = p ∨ dPrev
         expect(s.prove(d === 1 ? s.one : s.zero, roundBranchIndex(pj, dPrev)), `p=${pj} dPrev=${dPrev}`).to.be.true;
       }
     });
 
-    it("rejects a loser re-entering the race with a 1-cryptogram", function () {
-      const s = scenario(1, 0);
-      for (const real of [0, 1, 2]) expect(s.prove(s.one, real)).to.be.false;
-    });
-
-    it("rejects hiding a committed 1 while in the race", function () {
-      const s = scenario(1, 1);
+    it("rejects a loser re-entering the race with a 0-cryptogram", function () {
+      const s = scenario(0, 1); // committed 0 would keep it in the race, but it already lost
       for (const real of [0, 1, 2]) expect(s.prove(s.zero, real)).to.be.false;
     });
 
-    it("rejects raising a committed 0 while in the race", function () {
-      const s = scenario(0, 1);
+    it("rejects dropping out with a committed 0 while in the race (must submit a 0-cryptogram)", function () {
+      const s = scenario(0, 0);
       for (const real of [0, 1, 2]) expect(s.prove(s.one, real)).to.be.false;
     });
 
+    it("rejects staying in with a committed 1 while in the race", function () {
+      const s = scenario(1, 0);
+      for (const real of [0, 1, 2]) expect(s.prove(s.zero, real)).to.be.false;
+    });
+
     it("rejects a proof bound to another bidder or position", function () {
-      const s = scenario(1, 1);
-      const A = createBidder(3, 2);
+      const s = scenario(0, 0);
+      const A = createBidder(1, 2);
       const br = keyBranches(1, A.reg.X[1], A.reg.R[1], A.reg.b0);
       const proof = proveOr(TAGS.KEY, ctx, 1, 0, br, 0, [A.secret.x[1], A.secret.r[1]]);
       expect(verifyOr(TAGS.ROUND, ctx, 1, 0, br, proof)).to.be.false;
-      expect(s.prove(s.one, 0)).to.be.true;
+      expect(s.prove(s.zero, 0)).to.be.true;
     });
   });
-  describe("π_lose (Chaum-Pedersen: b_j* is a 0-cryptogram)", function () {
+  describe("π_lose (Chaum-Pedersen: b_j* is a 1-cryptogram)", function () {
     // Bidder A (index 0) against B (index 1) at a position jStar, c = 2.
-    const A = createBidder(3, 2);
-    const B = createBidder(3, 2);
+    const A = createBidder(1, 2);
+    const B = createBidder(2, 2);
     const jStar = 2;
     const Y = computeY([A.reg.X[jStar], B.reg.X[jStar]], 0);
     const x = A.secret.x[jStar];
-    const zero = cryptogram(0, x, A.reg.R[jStar], Y);
-    const one = cryptogram(1, x, A.reg.R[jStar], Y);
-    const prove = (b: typeof zero, c: ProofContext = ctx, j = jStar) =>
+    const loser = cryptogram(1, x, A.reg.R[jStar], Y);  // 1-cryptogram x·Y
+    const winner = cryptogram(0, x, A.reg.R[jStar], Y); // 0-cryptogram x·R
+    const prove = (b: typeof loser, c: ProofContext = ctx, j = jStar) =>
       proveOr(TAGS.LOSE, c, j, 0, loseBranches(A.reg.X[jStar], Y, b), 0, [x]);
-    const verify = (b: typeof zero, proof: OrProof, c: ProofContext = ctx, j = jStar) =>
+    const verify = (b: typeof loser, proof: OrProof, c: ProofContext = ctx, j = jStar) =>
       verifyOr(TAGS.LOSE, c, j, 0, loseBranches(A.reg.X[jStar], Y, b), proof);
 
     it("accepts a loser's proof (completeness)", function () {
-      expect(verify(zero, prove(zero))).to.be.true;
+      expect(verify(loser, prove(loser))).to.be.true;
     });
 
-    it("rejects a winner's proof: a 1-cryptogram is not x·Y (soundness)", function () {
-      expect(verify(one, prove(one))).to.be.false;
+    it("rejects a winner's proof: a 0-cryptogram is not x·Y (soundness)", function () {
+      expect(verify(winner, prove(winner))).to.be.false;
     });
 
     it("rejects a proof bound to another bidder, position or proof type", function () {
-      const proof = prove(zero);
-      expect(verify(zero, proof, other)).to.be.false;
-      expect(verify(zero, proof, ctx, jStar - 1)).to.be.false;
-      expect(verifyOr(TAGS.ROUND, ctx, jStar, 0, loseBranches(A.reg.X[jStar], Y, zero), proof)).to.be.false;
+      const proof = prove(loser);
+      expect(verify(loser, proof, other)).to.be.false;
+      expect(verify(loser, proof, ctx, jStar - 1)).to.be.false;
+      expect(verifyOr(TAGS.ROUND, ctx, jStar, 0, loseBranches(A.reg.X[jStar], Y, loser), proof)).to.be.false;
     });
   });
 });

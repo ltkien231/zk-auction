@@ -16,7 +16,7 @@ export type AuctionTranscript = {
   c: number;
   registrations: BidderRegistration[];
   b: G1Point[][];       // b[k][j] = b_ij of V_{k+1}; b[k][0] = b_i0
-  T: number[];          // T_j, T[0] = 1 (virtual)
+  T: number[];          // T_j = AND_i d_ij = bit j of the winning bid; T[0] = 0 (virtual)
   jStar: number;        // last deciding position
   winningPrice: number;
 };
@@ -65,7 +65,7 @@ export function runAuction(bids: number[], c: number) {
   // Phase 3: rounds j = 1 … c.
   const column = (j: number) => registrations.map((reg) => reg.X[j]);
   const b: G1Point[][] = registrations.map((reg) => [reg.b0]);
-  const T: number[] = [1];
+  const T: number[] = [0];
   for (let j = 1; j <= c; j++) {
     const p = prevDecidingPosition(T, j); // the contract's lastDeciding
     const Xj = column(j);

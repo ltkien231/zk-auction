@@ -3,8 +3,9 @@ import { expect } from "chai";
 import hre from "hardhat";
 import { encodeAbiParameters, getAddress, keccak256, parseEther } from "viem";
 import {
-  Bidder, BIT_LENGTH, G_POINT, RegistrationViem, TAGS, computeY, loseBranches, pointToViem, proveOr, randomScalar,
-  viemToPoint,
+  Bidder, BIT_LENGTH, G_POINT, R_ORDER, RegistrationViem, TAGS, bitBranches, commitBit, computeY, cryptogram,
+  epsilonToViem, keyBranches, loseBranches, maxBid, pointAdd, scalarMul,
+  pointToViem, prevDecidingPosition, proveOr, randomScalar, roundBranchIndex, roundBranches, viemToPoint,
 } from "../utils";
 
 const G_VIEM  = pointToViem(G_POINT);
@@ -18,8 +19,8 @@ const PERIODS = {
   lose: BigInt(PERIOD), settle: BigInt(PERIOD),
 };
 
-const BIDS     = [583, 324, 903, 785];       // max 903, unique winner (index 2)
-const TIE_BIDS = [12000, 7, 12000, 500];     // tie between index 0 and 2
+const BIDS     = [583, 903, 324, 785];       // min 324, unique winner (index 2)
+const TIE_BIDS = [7, 12000, 7, 500];         // tie between index 0 and 2
 
 const POINT_ABI = [
   { name: "x_a", type: "bytes32" }, { name: "x_b", type: "bytes32" },
@@ -37,12 +38,12 @@ const EPSILON_ABI = [{
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 async function deploy(nBidders: number) {
-  const [seller, ...rest] = await hre.viem.getWalletClients();
+  const [purchaser, ...rest] = await hre.viem.getWalletClients();
   const wallets   = rest.slice(0, nBidders);
   const whitelist = wallets.map((w) => getAddress(w.account.address));
   const auction   = await hre.viem.deployContract("Auction", [whitelist, PERIODS], { value: DEPOSIT });
   const publicClient = await hre.viem.getPublicClient();
-  return { auction, seller, wallets, publicClient };
+  return { auction, purchaser, wallets, publicClient };
 }
 
 type Deployed = Awaited<ReturnType<typeof deploy>>;
@@ -132,8 +133,9 @@ async function loseProof(ctx: Ctx, k: number) {
   return ctx.bidders[k].proveLoss(jStar, col);
 }
 
-const bitsOf = (p: number) => [1, ...p.toString(2).padStart(c, "0").split("").map(Number)];
-const winnerOf = (bids: number[]) => bids.indexOf(Math.max(...bids));
+/** Expected T for a winning (lowest) price p: T_0 = 0, then T_j = bit j of p. */
+const bitsOf = (p: number) => [0, ...p.toString(2).padStart(c, "0").split("").map(Number)];
+const winnerOf = (bids: number[]) => bids.indexOf(Math.min(...bids));
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
@@ -143,32 +145,32 @@ describe("Auction", function () {
   // ─── Phase 1 ───────────────────────────────────────────────────────────────
 
   describe("Deployment", function () {
-    it("sets seller, n, deposit and T_0 = 1", async function () {
-      const { auction, seller, wallets } = await deploy(4);
-      expect(await auction.read.seller()).to.equal(getAddress(seller.account.address));
+    it("sets purchaser, n, deposit and T_0 = 0", async function () {
+      const { auction, purchaser, wallets } = await deploy(4);
+      expect(await auction.read.purchaser()).to.equal(getAddress(purchaser.account.address));
       expect(await auction.read.n()).to.equal(BigInt(wallets.length));
       expect(await auction.read.deposit()).to.equal(DEPOSIT);
-      expect(await auction.read.getT()).to.deep.equal([1]);
+      expect(await auction.read.getT()).to.deep.equal([0]);
       expect(await auction.read.currentRound()).to.equal(0n);
     });
 
     it("rejects a deploy without deposit or with fewer than 2 bidders", async function () {
       const [, a, b] = await hre.viem.getWalletClients();
       await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address], PERIODS]))
-        .to.be.rejectedWith("Seller must deposit");
+        .to.be.rejectedWith("Purchaser must deposit");
       await expect(hre.viem.deployContract("Auction", [[a.account.address], PERIODS], { value: DEPOSIT }))
         .to.be.rejectedWith("Need at least 2 bidders");
     });
 
-    it("rejects a whitelist with a zero address, a duplicate, or the seller", async function () {
-      const [seller, a, b] = await hre.viem.getWalletClients();
+    it("rejects a whitelist with a zero address, a duplicate, or the purchaser", async function () {
+      const [purchaser, a, b] = await hre.viem.getWalletClients();
       const zero = "0x0000000000000000000000000000000000000000";
       await expect(hre.viem.deployContract("Auction", [[a.account.address, zero], PERIODS], { value: DEPOSIT }))
         .to.be.rejectedWith("Zero address in whitelist");
       await expect(hre.viem.deployContract("Auction", [[a.account.address, b.account.address, a.account.address], PERIODS], { value: DEPOSIT }))
         .to.be.rejectedWith("Duplicate in whitelist");
-      await expect(hre.viem.deployContract("Auction", [[a.account.address, seller.account.address], PERIODS], { value: DEPOSIT }))
-        .to.be.rejectedWith("Seller cannot bid");
+      await expect(hre.viem.deployContract("Auction", [[a.account.address, purchaser.account.address], PERIODS], { value: DEPOSIT }))
+        .to.be.rejectedWith("Purchaser cannot bid");
     });
   });
 
@@ -219,7 +221,7 @@ describe("Auction", function () {
       await expect(auction.write.addBidder(args, { account: outsider.account, value: DEPOSIT }))
         .to.be.rejectedWith("Not whitelisted");
       await expect(auction.write.addBidder(args, { account: wallets[0].account, value: 1n }))
-        .to.be.rejectedWith("Must match seller deposit");
+        .to.be.rejectedWith("Must match purchaser deposit");
       await expect(auction.write.addBidder(regArgs({ ...reg, epsilon: reg.epsilon.slice(1) }), as0))
         .to.be.rejectedWith("Wrong number of commitments");
       await expect(auction.write.addBidder(regArgs({ ...reg, X: reg.X.slice(1) }), as0))
@@ -254,6 +256,112 @@ describe("Auction", function () {
 
       await auction.write.addBidder(regArgs(own), as1);
     });
+
+    const ZERO = {
+      x_a: `0x${"0".repeat(64)}`, x_b: `0x${"0".repeat(64)}`, y_a: `0x${"0".repeat(64)}`, y_b: `0x${"0".repeat(64)}`,
+    } as const;
+
+    it("rejects forged, misplaced or malformed key proofs (π_key, π_0)", async function () {
+      const d = await deploy(3);
+      const { auction, wallets } = d;
+      const first = await bidderFor(d, 5, 0);
+      await auction.write.addBidder(regArgs(first.registration), { account: wallets[0].account, value: DEPOSIT });
+
+      const v = await bidderFor(d, 9, 1);
+      const own = v.registration;
+      const as1 = { account: wallets[1].account, value: DEPOSIT };
+      const withKeyProof = (j: number, proof: (typeof own.keyProofs)[number]) =>
+        own.keyProofs.map((pr, k) => (k === j ? proof : pr));
+      const reject = (reg: RegistrationViem, msg: string) =>
+        expect(auction.write.addBidder(regArgs(reg), as1)).to.be.rejectedWith(msg);
+
+      // Copying another bidder's key X_i2: the own proof does not match, and without x a proof
+      // can only be forged with a wrong witness.
+      const copiedX = first.registration.X[2];
+      await reject({ ...own, X: own.X.map((X, j) => (j === 2 ? copiedX : X)) }, "Invalid key proof");
+      const forged = proveOr(TAGS.KEY, v.context, 2, 0,
+        keyBranches(2, viemToPoint(copiedX), viemToPoint(own.R[2]), viemToPoint(own.b0)), 0,
+        [randomScalar(), (v as any).secret.r[2]]);
+      await reject({ ...own, X: own.X.map((X, j) => (j === 2 ? copiedX : X)), keyProofs: withKeyProof(2, forged) },
+        "Invalid key proof");
+
+      // A proof is bound to its position j: swapping two key proofs fails.
+      const swappedKeys = [...own.keyProofs];
+      [swappedKeys[1], swappedKeys[2]] = [swappedKeys[2], swappedKeys[1]];
+      await reject({ ...own, keyProofs: swappedKeys }, "Invalid key proof");
+
+      // Keys and b_i0 at infinity are rejected before any proof check.
+      await reject({ ...own, X: own.X.map((X, j) => (j === 1 ? ZERO : X)) }, "Key is infinity");
+      await reject({ ...own, R: own.R.map((R, j) => (j === 1 ? ZERO : R)) }, "Key is infinity");
+      await reject({ ...own, b0: ZERO }, "b0 is infinity");
+
+      // A point that is not on the curve is rejected by the precompile.
+      const offCurve = { ...own.X[1], y_b: (own.X[1].y_b.slice(0, -1) + (own.X[1].y_b.endsWith("0") ? "1" : "0")) as `0x${string}` };
+      await reject({ ...own, X: own.X.map((X, j) => (j === 1 ? offCurve : X)) }, "BLS12_G1MSM failed");
+
+      // Malformed proofs: a response ≥ r, a missing response, an extra branch.
+      const pr = own.keyProofs[3];
+      await reject({ ...own, keyProofs: withKeyProof(3, { e: pr.e, z: [[pr.z[0][0] + R_ORDER, pr.z[0][1]]] }) },
+        "Invalid key proof");
+      await reject({ ...own, keyProofs: withKeyProof(3, { e: pr.e, z: [[pr.z[0][0]]] }) }, "Invalid key proof");
+      await reject({ ...own, keyProofs: withKeyProof(3, { e: [...pr.e, 0n], z: [...pr.z, pr.z[0]] }) },
+        "Invalid key proof");
+
+      // Control: the honest registration is accepted.
+      await auction.write.addBidder(regArgs(own), as1);
+    });
+
+    it("rejects commitments that are not a bit, not the bidder's own, or misplaced (π_bit)", async function () {
+      const d = await deploy(3);
+      const { auction, wallets } = d;
+      const first = await bidderFor(d, 5, 0);
+      await auction.write.addBidder(regArgs(first.registration), { account: wallets[0].account, value: DEPOSIT });
+
+      const v = await bidderFor(d, 9, 1);
+      const own = v.registration;
+      const as1 = { account: wallets[1].account, value: DEPOSIT };
+      const reject = (reg: RegistrationViem) =>
+        expect(auction.write.addBidder(regArgs(reg), as1)).to.be.rejectedWith("Invalid bit proof");
+      const at = <T>(xs: T[], k: number, x: T) => xs.map((y, i) => (i === k ? x : y));
+
+      // ε commits to 2 (not a bit): E = (αβ + 2)·G. With α known, neither branch can be proved.
+      const alpha = randomScalar(), beta = randomScalar();
+      const one = commitBit(1, alpha, beta);
+      const two = { ...one, E: pointAdd(one.E, G_POINT) };
+      for (const real of [0, 1]) {
+        const proof = proveOr(TAGS.BIT, v.context, 1, 0, bitBranches(two), real, [alpha]);
+        await reject({ ...own, epsilon: at(own.epsilon, 0, epsilonToViem(two)), bitProofs: at(own.bitProofs, 0, proof) });
+      }
+      // ε commits to −1 (E = (αβ − 1)·G): also not a bit.
+      const minusOne = { ...one, E: pointAdd(commitBit(0, alpha, beta).E, scalarMul(G_POINT, R_ORDER - 1n)) };
+      for (const real of [0, 1]) {
+        const proof = proveOr(TAGS.BIT, v.context, 1, 0, bitBranches(minusOne), real, [alpha]);
+        await reject({ ...own, epsilon: at(own.epsilon, 0, epsilonToViem(minusOne)), bitProofs: at(own.bitProofs, 0, proof) });
+      }
+
+      // Copying another bidder's commitment: its proof is bound to that bidder, and without α a
+      // proof can only be forged with a wrong witness.
+      const copied = first.registration.epsilon[0];
+      await reject({ ...own, epsilon: at(own.epsilon, 0, copied), bitProofs: at(own.bitProofs, 0, first.registration.bitProofs[0]) });
+      const copiedPts = { E: viemToPoint(copied.E), A: viemToPoint(copied.A), B: viemToPoint(copied.B) };
+      for (const real of [0, 1]) {
+        const proof = proveOr(TAGS.BIT, v.context, 1, 0, bitBranches(copiedPts), real, [randomScalar()]);
+        await reject({ ...own, epsilon: at(own.epsilon, 0, copied), bitProofs: at(own.bitProofs, 0, proof) });
+      }
+
+      // A proof is bound to its position j: swapping two commitments together with their proofs fails.
+      const eps = [...own.epsilon], proofs = [...own.bitProofs];
+      [eps[0], eps[1]] = [eps[1], eps[0]];
+      [proofs[0], proofs[1]] = [proofs[1], proofs[0]];
+      await reject({ ...own, epsilon: eps, bitProofs: proofs });
+
+      // Malformed: a single branch instead of two.
+      const pr = own.bitProofs[2];
+      await reject({ ...own, bitProofs: at(own.bitProofs, 2, { e: [pr.e[0]], z: [pr.z[0]] }) });
+
+      // Control: the honest registration is accepted.
+      await auction.write.addBidder(regArgs(own), as1);
+    });
   });
 
   // ─── Phase 3 ───────────────────────────────────────────────────────────────
@@ -270,7 +378,7 @@ describe("Auction", function () {
 
     it("enforces round order, one submission per round, and bidders only", async function () {
       const ctx = await setup(BIDS); // fresh Bidders: this test advances bidder 0's round state
-      const { auction, wallets, seller } = ctx;
+      const { auction, wallets, purchaser } = ctx;
       const inp = await roundInputs(ctx, 1);
       const args = submissionArgs(ctx, 0, 1, inp);
 
@@ -279,7 +387,7 @@ describe("Auction", function () {
       await auction.write.submitCryptogram(args, { account: wallets[0].account });
       await expect(auction.write.submitCryptogram(args, { account: wallets[0].account }))
         .to.be.rejectedWith("Already submitted");
-      await expect(auction.write.submitCryptogram(args, { account: seller.account }))
+      await expect(auction.write.submitCryptogram(args, { account: purchaser.account }))
         .to.be.rejectedWith("Not a registered bidder");
       expect(await auction.read.roundCount()).to.equal(1n);
     });
@@ -308,13 +416,13 @@ describe("Auction", function () {
       await auction.write.submitCryptogram([j, b, eps, proof], as(0));
     });
 
-    it("computes T and the winning price = max(bids)", async function () {
+    it("computes T and the winning price = min(bids)", async function () {
       const { auction, bids } = await loadFixture(finishedFixture);
-      const max = Math.max(...bids);
-      expect((await auction.read.getT()).map(Number)).to.deep.equal(bitsOf(max));
-      expect(await auction.read.winningPrice()).to.equal(BigInt(max));
+      const min = Math.min(...bids);
+      expect((await auction.read.getT()).map(Number)).to.deep.equal(bitsOf(min));
+      expect(await auction.read.winningPrice()).to.equal(BigInt(min));
       expect(await auction.read.currentRound()).to.equal(BigInt(c + 1));
-      const jStar = max.toString(2).padStart(c, "0").lastIndexOf("1") + 1;
+      const jStar = min.toString(2).padStart(c, "0").lastIndexOf("0") + 1;
       expect(await auction.read.lastDeciding()).to.equal(BigInt(jStar));
     });
 
@@ -323,6 +431,115 @@ describe("Auction", function () {
       const bidders0Eps = () => bidders[0].registration.epsilon[0];
       await expect(auction.write.submitCryptogram([BigInt(c + 1), G_VIEM, bidders0Eps(), { e: [], z: [] }],
         { account: wallets[0].account })).to.be.rejectedWith("Not in a round");
+    });
+  });
+
+  // ─── Dishonest bidders: wrong cryptograms ──────────────────────────────────
+
+  describe("dishonest cryptograms", function () {
+    type RoundInputs = Awaited<ReturnType<typeof roundInputs>>;
+
+    /**
+     * A dishonest submission of bidder k in round j: cryptogram `b` (any point) with a π_ij built
+     * from the bidder's real secrets, claiming branch `real` and previous deciding position `p`.
+     * Does not change the Bidder's state.
+     */
+    function forged(ctx: Ctx, k: number, j: number, inp: RoundInputs, b: ReturnType<typeof viemToPoint>,
+      real: number, p = prevDecidingPosition(inp.T, j)) {
+      const v = ctx.bidders[k] as any; // test access to the bidder's secrets and history
+      const Xp = p === prevDecidingPosition(inp.T, j) ? inp.Xp : inp.Xj.map((_, i) => ctx.bidders[i].registrationPoints.X[p]);
+      const eps = v.reg.epsilon[j - 1];
+      const branches = roundBranches({
+        eps,
+        Xj: v.reg.X[j], Rj: v.reg.R[j], Yj: computeY(inp.Xj, k), bj: b,
+        Xp: v.reg.X[p], Rp: v.reg.R[p], Yp: computeY(Xp, k), bp: v.b[p],
+      });
+      const w = real === 2 ? [v.secret.x[j], v.secret.x[p]] : [v.secret.x[j], v.secret.x[p], v.secret.alpha[j - 1]];
+      const proof = proveOr(TAGS.ROUND, v.context, j, p, branches, real, w);
+      return [BigInt(j), pointToViem(b), epsilonToViem(eps), proof] as const;
+    }
+
+    /** Bidder k's honest d_ij and the opposite cryptogram (the one a cheater would submit). */
+    function cheatCase(ctx: Ctx, k: number, j: number, inp: RoundInputs) {
+      const v = ctx.bidders[k] as any;
+      const p = prevDecidingPosition(inp.T, j);
+      const dPrev = v.d[p] as number;
+      const pBit = v.secret.pBits[j - 1] as number;
+      const d = pBit | dPrev;
+      const wrong = cryptogram(1 - d, v.secret.x[j], v.reg.R[j], computeY(inp.Xj, k));
+      const kind = dPrev === 1 ? "lost: re-enters with x·R"
+        : pBit === 0 ? "in race, bit 0: drops out with x·Y"
+        : "in race, bit 1: stays in with x·R";
+      return { wrong, kind };
+    }
+
+    it("rejects the opposite cryptogram in every round, whatever branch the proof claims", async function () {
+      // Every bidder tries the wrong cryptogram before its honest submission, in every round.
+      // This covers all three ways to cheat: hide a 0 bit, claim a 0 bit, re-enter after losing.
+      const ctx = await setup(BIDS);
+      const kinds = new Set<string>();
+      for (let j = 1; j <= c; j++) {
+        const inp = await roundInputs(ctx, j);
+        for (let k = 0; k < BIDS.length; k++) {
+          const { wrong, kind } = cheatCase(ctx, k, j, inp);
+          kinds.add(kind);
+          for (const real of [0, 1, 2]) {
+            await expect(ctx.auction.write.submitCryptogram(forged(ctx, k, j, inp, wrong, real) as any,
+              { account: ctx.wallets[k].account })).to.be.rejectedWith("Invalid round proof");
+          }
+          await ctx.auction.write.submitCryptogram(submissionArgs(ctx, k, j, inp), { account: ctx.wallets[k].account });
+        }
+      }
+      expect([...kinds].sort()).to.deep.equal([
+        "in race, bit 0: drops out with x·Y",
+        "in race, bit 1: stays in with x·R",
+        "lost: re-enters with x·R",
+      ]);
+      // The cheating attempts changed nothing: the price is still min(bids).
+      expect(await ctx.auction.read.winningPrice()).to.equal(BigInt(Math.min(...BIDS)));
+    });
+
+    it("rejects a proof against a wrong previous deciding position", async function () {
+      // A loser could try to prove its status from a position where it still held x·R.
+      const ctx = await setup(BIDS);
+      let j = 1;
+      for (; j <= c; j++) {
+        const inp = await roundInputs(ctx, j);
+        const p = prevDecidingPosition(inp.T, j);
+        const loser = ctx.bidders.findIndex((v: any) => v.d[p] === 1);
+        if (loser >= 0 && p > 0) {
+          // Claim "in race" against ←j' = 0, where every bidder holds the 0-cryptogram b_i0.
+          const v = ctx.bidders[loser] as any;
+          const b0 = cryptogram(0, v.secret.x[j], v.reg.R[j], computeY(inp.Xj, loser));
+          const real = v.secret.pBits[j - 1] === 0 ? 0 : 1;
+          await expect(ctx.auction.write.submitCryptogram(forged(ctx, loser, j, inp, b0, real, 0) as any,
+            { account: ctx.wallets[loser].account })).to.be.rejectedWith("Invalid round proof");
+          return;
+        }
+        for (let k = 0; k < BIDS.length; k++) {
+          await ctx.auction.write.submitCryptogram(submissionArgs(ctx, k, j, inp), { account: ctx.wallets[k].account });
+        }
+      }
+      expect.fail("no round with a loser and a real deciding position");
+    });
+
+    it("rejects a cryptogram of the right kind but with another key", async function () {
+      const ctx = await setup(BIDS);
+      const inp = await roundInputs(ctx, 1);
+      const v = ctx.bidders[0] as any;
+      const honest = v.secret.pBits[0] | 0;
+      // Same kind of cryptogram as the honest one, but with a fresh x instead of x_i1.
+      const other = cryptogram(honest, randomScalar(), v.reg.R[1], computeY(inp.Xj, 0));
+      for (const real of [0, 1, 2]) {
+        await expect(ctx.auction.write.submitCryptogram(forged(ctx, 0, 1, inp, other, real) as any,
+          { account: ctx.wallets[0].account })).to.be.rejectedWith("Invalid round proof");
+      }
+      // Control: the same proof builder with the honest cryptogram and branch is accepted, so the
+      // rejections above come from the cheating, not from the test helper.
+      const right = cryptogram(honest, v.secret.x[1], v.reg.R[1], computeY(inp.Xj, 0));
+      await ctx.auction.write.submitCryptogram(forged(ctx, 0, 1, inp, right, roundBranchIndex(v.secret.pBits[0], 0)) as any,
+        { account: ctx.wallets[0].account });
+      expect(await ctx.auction.read.roundCount()).to.equal(1n);
     });
   });
 
@@ -357,7 +574,7 @@ describe("Auction", function () {
     it("tie: the first valid claim wins, the second is rejected", async function () {
       const { auction, wallets, bidders } = await loadFixture(tieFixture);
       const jStar = Number(await auction.read.lastDeciding());
-      expect(await auction.read.winningPrice()).to.equal(12000n);
+      expect(await auction.read.winningPrice()).to.equal(7n);
       expect(bidders.filter((v) => v.isWinner(jStar)).map((v) => v.index)).to.deep.equal([0, 2]);
 
       await auction.write.declareWinner([bidders[2].reveal(jStar)], { account: wallets[2].account });
@@ -370,19 +587,19 @@ describe("Auction", function () {
   // ─── Large auction ─────────────────────────────────────────────────────────
 
   describe("Large auction (c = 16, n = 50)", function () {
-    it("runs all phases and finds max(bids)", async function () {
+    it("runs all phases and finds min(bids)", async function () {
       const nBidders = 50;
-      const bids = Array.from({ length: nBidders }, () => 1 + Math.floor(Math.random() * (2 ** c - 1)));
-      const max = Math.max(...bids);
-      const expectedWinners = bids.map((p, k) => (p === max ? k : -1)).filter((k) => k >= 0);
+      const bids = Array.from({ length: nBidders }, () => 1 + Math.floor(Math.random() * maxBid(c)));
+      const min = Math.min(...bids);
+      const expectedWinners = bids.map((p, k) => (p === min ? k : -1)).filter((k) => k >= 0);
 
       const ctx = await setup(bids);
       expect(await ctx.auction.read.bidderCount()).to.equal(BigInt(nBidders));
       expect(await ctx.auction.read.currentRound()).to.equal(1n);
 
       await runRounds(ctx);
-      expect((await ctx.auction.read.getT()).map(Number)).to.deep.equal(bitsOf(max));
-      expect(await ctx.auction.read.winningPrice()).to.equal(BigInt(max));
+      expect((await ctx.auction.read.getT()).map(Number)).to.deep.equal(bitsOf(min));
+      expect(await ctx.auction.read.winningPrice()).to.equal(BigInt(min));
 
       const jStar = Number(await ctx.auction.read.lastDeciding());
       const claimants = ctx.bidders.map((v, k) => (v.isWinner(jStar) ? k : -1)).filter((k) => k >= 0);
@@ -392,9 +609,9 @@ describe("Auction", function () {
       await ctx.auction.write.declareWinner([ctx.bidders[w].reveal(jStar)], { account: ctx.wallets[w].account });
       expect(await ctx.auction.read.winner()).to.equal(getAddress(ctx.wallets[w].account.address));
 
-      await ctx.auction.write.settle({ account: ctx.wallets[w].account, value: BigInt(max) });
-      await ctx.auction.write.finalize();
-      await withdrawAll(ctx, [ctx.seller, ...ctx.wallets]);
+      await ctx.auction.write.settle({ account: ctx.purchaser.account, value: BigInt(min) });
+      await ctx.auction.write.finalize({ account: ctx.purchaser.account });
+      await withdrawAll(ctx, [ctx.purchaser, ...ctx.wallets]);
       expect(await ctx.publicClient.getBalance({ address: ctx.auction.address })).to.equal(0n);
     });
   });
@@ -407,36 +624,35 @@ describe("Auction", function () {
       const jStar = Number(await ctx.auction.read.lastDeciding());
       const w = winnerOf(ctx.bids);
       await ctx.auction.write.declareWinner([ctx.bidders[w].reveal(jStar)], { account: ctx.wallets[w].account });
-      return { ...ctx, w, price: BigInt(Math.max(...ctx.bids)) };
+      return { ...ctx, w, price: BigInt(Math.min(...ctx.bids)) };
     }
 
     it("rejects settle/finalize out of order or by the wrong party", async function () {
-      const { auction, wallets, w, price } = await loadFixture(declaredFixture);
-      const loser = (w + 1) % wallets.length;
-      await expect(auction.write.finalize()).to.be.rejectedWith("Not settled");
-      await expect(auction.write.settle({ account: wallets[loser].account, value: price }))
-        .to.be.rejectedWith("Only winner can settle");
-      await expect(auction.write.settle({ account: wallets[w].account, value: price - 1n }))
+      const { auction, wallets, purchaser, w, price } = await loadFixture(declaredFixture);
+      await expect(auction.write.finalize({ account: purchaser.account })).to.be.rejectedWith("Not settled");
+      await expect(auction.write.settle({ account: wallets[w].account, value: price }))
+        .to.be.rejectedWith("Only purchaser can call");
+      await expect(auction.write.settle({ account: purchaser.account, value: price - 1n }))
         .to.be.rejectedWith("Must pay winning price");
     });
 
-    it("refunds losers, pays the seller, returns deposits (via withdraw)", async function () {
+    it("purchaser pays the winner, losers are refunded, deposits returned (via withdraw)", async function () {
       const ctx = await loadFixture(declaredFixture);
-      const { auction, wallets, seller, publicClient, w, price } = ctx;
+      const { auction, wallets, purchaser, publicClient, w, price } = ctx;
       const owed = (k: Wallet) => auction.read.owed([k.account.address]);
       const losers = wallets.filter((_, k) => k !== w);
 
-      await auction.write.settle({ account: wallets[w].account, value: price });
+      await auction.write.settle({ account: purchaser.account, value: price });
       for (const l of losers) expect(await owed(l)).to.equal(DEPOSIT);
       expect(await owed(wallets[w])).to.equal(0n);
-      await expect(auction.write.settle({ account: wallets[w].account, value: price }))
+      await expect(auction.write.settle({ account: purchaser.account, value: price }))
         .to.be.rejectedWith("Already settled");
 
       await expect(auction.write.finalize({ account: wallets[w].account }))
-        .to.be.rejectedWith("Only seller can call");
-      await auction.write.finalize();
-      expect(await owed(seller)).to.equal(DEPOSIT + price);
-      expect(await owed(wallets[w])).to.equal(DEPOSIT);
+        .to.be.rejectedWith("Only purchaser can call");
+      await auction.write.finalize({ account: purchaser.account });
+      expect(await owed(wallets[w])).to.equal(DEPOSIT + price);
+      expect(await owed(purchaser)).to.equal(DEPOSIT);
       expect(await auction.read.auctionEnded()).to.be.true;
 
       // withdraw pays exactly the credited amount, once.
@@ -447,7 +663,7 @@ describe("Auction", function () {
       expect(await publicClient.getBalance({ address: losers[0].account.address })).to.equal(before + DEPOSIT - gas);
       await expect(auction.write.withdraw({ account: losers[0].account })).to.be.rejectedWith("Nothing to withdraw");
 
-      await withdrawAll(ctx, [seller, ...wallets]);
+      await withdrawAll(ctx, [purchaser, ...wallets]);
       expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
     });
   });
@@ -456,7 +672,7 @@ describe("Auction", function () {
   describe("Deadlines and timeouts", function () {
     it("registration: rejects late registration; the timeout refunds everyone", async function () {
       const d = await deploy(3);
-      const { auction, wallets, seller, publicClient } = d;
+      const { auction, wallets, purchaser, publicClient } = d;
       const v = await bidderFor(d, 5, 0);
       await auction.write.addBidder(regArgs(v.registration), { account: wallets[0].account, value: DEPOSIT });
       await expect(auction.write.timeoutRegistration()).to.be.rejectedWith("Deadline not reached");
@@ -469,8 +685,8 @@ describe("Auction", function () {
       await auction.write.timeoutRegistration();
       expect(await auction.read.auctionEnded()).to.be.true;
       expect(await auction.read.owed([wallets[0].account.address])).to.equal(DEPOSIT);
-      expect(await auction.read.owed([seller.account.address])).to.equal(DEPOSIT);
-      await withdrawAll(d, [seller, ...wallets]);
+      expect(await auction.read.owed([purchaser.account.address])).to.equal(DEPOSIT);
+      await withdrawAll(d, [purchaser, ...wallets]);
       expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
     });
 
@@ -496,7 +712,7 @@ describe("Auction", function () {
 
     it("round timeout: slashes bidders without a submission, refunds the others", async function () {
       const ctx = await setup(BIDS);
-      const { auction, wallets, seller, publicClient } = ctx;
+      const { auction, wallets, purchaser, publicClient } = ctx;
       const inp = await roundInputs(ctx, 1);
       const late = submissionArgs(ctx, 3, 1, inp);
       for (let k = 0; k < 3; k++) {
@@ -507,16 +723,16 @@ describe("Auction", function () {
       await time.increase(PERIOD + 1);
       await expect(auction.write.submitCryptogram(late, { account: wallets[3].account }))
         .to.be.rejectedWith("Round deadline passed");
-      await auction.write.timeoutRound({ account: seller.account }); // anyone can call it
+      await auction.write.timeoutRound({ account: purchaser.account }); // anyone can call it
 
       const share = refundWithShare(1, 3);
       for (let k = 0; k < 3; k++) expect(await auction.read.owed([wallets[k].account.address])).to.equal(share);
       expect(await auction.read.owed([wallets[3].account.address])).to.equal(0n);
-      expect(await auction.read.owed([seller.account.address])).to.equal(5n * DEPOSIT - 3n * share);
+      expect(await auction.read.owed([purchaser.account.address])).to.equal(5n * DEPOSIT - 3n * share);
       await expect(auction.write.submitCryptogram(late, { account: wallets[3].account }))
         .to.be.rejectedWith("Auction already ended");
 
-      expect(await withdrawAll(ctx, [seller, ...wallets])).to.equal(5n * DEPOSIT);
+      expect(await withdrawAll(ctx, [purchaser, ...wallets])).to.equal(5n * DEPOSIT);
       expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
     });
 
@@ -560,7 +776,7 @@ describe("Auction", function () {
 
     it("reveal timeout: slashes the silent winner and any loser without π_lose", async function () {
       const ctx = await loadFixture(finishedFixture);
-      const { auction, wallets, seller, publicClient, bids } = ctx;
+      const { auction, wallets, purchaser, publicClient, bids } = ctx;
       const w = winnerOf(bids);       // index 2
       const provers = [0, 1];         // bidder 3 loses but stays silent too
 
@@ -576,9 +792,9 @@ describe("Auction", function () {
       for (const k of provers) expect(await auction.read.owed([wallets[k].account.address])).to.equal(share);
       expect(await auction.read.owed([wallets[w].account.address])).to.equal(0n);
       expect(await auction.read.owed([wallets[3].account.address])).to.equal(0n);
-      expect(await auction.read.owed([seller.account.address])).to.equal(DEPOSIT);
+      expect(await auction.read.owed([purchaser.account.address])).to.equal(DEPOSIT);
 
-      expect(await withdrawAll(ctx, [seller, ...wallets])).to.equal(5n * DEPOSIT);
+      expect(await withdrawAll(ctx, [purchaser, ...wallets])).to.equal(5n * DEPOSIT);
       expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
     });
 
@@ -591,9 +807,9 @@ describe("Auction", function () {
       await expect(auction.write.timeoutReveal()).to.be.rejectedWith("Winner already declared");
     });
 
-    it("settle timeout: the winner who does not pay is slashed", async function () {
+    it("settle timeout: the purchaser who does not pay is slashed", async function () {
       const ctx = await loadFixture(finishedFixture);
-      const { auction, wallets, seller, publicClient, bidders, bids } = ctx;
+      const { auction, wallets, purchaser, publicClient, bidders, bids } = ctx;
       const w = winnerOf(bids);
       const jStar = Number(await auction.read.lastDeciding());
       await auction.write.declareWinner([bidders[w].reveal(jStar)], { account: wallets[w].account });
@@ -602,18 +818,17 @@ describe("Auction", function () {
 
       await time.increase(PERIOD + 1);
       const price = await auction.read.winningPrice();
-      await expect(auction.write.settle({ account: wallets[w].account, value: price }))
+      await expect(auction.write.settle({ account: purchaser.account, value: price }))
         .to.be.rejectedWith("Settle deadline passed");
       await auction.write.timeoutSettle();
 
-      const share = refundWithShare(1, 3);
-      for (let k = 0; k < wallets.length; k++) {
-        expect(await auction.read.owed([wallets[k].account.address])).to.equal(k === w ? 0n : share);
-      }
-      expect(await auction.read.owed([seller.account.address])).to.equal(5n * DEPOSIT - 3n * share);
-      await expect(auction.write.finalize()).to.be.rejectedWith("Auction already ended");
+      // The purchaser's deposit is split among the 4 bidders (the remainder, here 0, goes to the winner).
+      const share = refundWithShare(1, 4);
+      for (const k of wallets) expect(await auction.read.owed([k.account.address])).to.equal(share);
+      expect(await auction.read.owed([purchaser.account.address])).to.equal(0n);
+      await expect(auction.write.finalize({ account: purchaser.account })).to.be.rejectedWith("Auction already ended");
 
-      expect(await withdrawAll(ctx, [seller, ...wallets])).to.equal(5n * DEPOSIT);
+      expect(await withdrawAll(ctx, [purchaser, ...wallets])).to.equal(5n * DEPOSIT);
       expect(await publicClient.getBalance({ address: auction.address })).to.equal(0n);
     });
   });

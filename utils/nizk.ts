@@ -165,10 +165,11 @@ export type RoundStatement = {
 };
 
 /**
- * π_ij, witnesses (x_j, x_p, α_j):
- *   0: d = 1                b_j = x_j·R_j, b_p = x_p·R_p, ε_j encodes 1
- *   1: in race, p_ij = 0    b_j = x_j·Y_j, b_p = x_p·R_p, ε_j encodes 0
- *   2: already lost         b_j = x_j·Y_j, b_p = x_p·Y_p
+ * π_ij for d_ij = p_ij ∨ d_i(←j), witnesses (x_j, x_p, α_j). x·R is the 0-cryptogram, x·Y the
+ * 1-cryptogram:
+ *   0: in race (d_p = 0), p_ij = 0 → d = 0    b_j = x_j·R_j, b_p = x_p·R_p, ε_j encodes 0
+ *   1: in race (d_p = 0), p_ij = 1 → d = 1    b_j = x_j·Y_j, b_p = x_p·R_p, ε_j encodes 1
+ *   2: already lost (d_p = 1) → d = 1           b_j = x_j·Y_j, b_p = x_p·Y_p
  */
 export function roundBranches(s: RoundStatement): Branch[] {
   const { eps } = s;
@@ -176,12 +177,12 @@ export function roundBranches(s: RoundStatement): Branch[] {
     [
       { base: G_POINT, pub: s.Xj, w: 0 }, { base: s.Rj, pub: s.bj, w: 0 },
       { base: G_POINT, pub: s.Xp, w: 1 }, { base: s.Rp, pub: s.bp, w: 1 },
-      { base: G_POINT, pub: eps.A, w: 2 }, { base: eps.B, pub: pointSub(eps.E, G_POINT), w: 2 },
+      { base: G_POINT, pub: eps.A, w: 2 }, { base: eps.B, pub: eps.E, w: 2 },
     ],
     [
       { base: G_POINT, pub: s.Xj, w: 0 }, { base: s.Yj, pub: s.bj, w: 0 },
       { base: G_POINT, pub: s.Xp, w: 1 }, { base: s.Rp, pub: s.bp, w: 1 },
-      { base: G_POINT, pub: eps.A, w: 2 }, { base: eps.B, pub: eps.E, w: 2 },
+      { base: G_POINT, pub: eps.A, w: 2 }, { base: eps.B, pub: pointSub(eps.E, G_POINT), w: 2 },
     ],
     [
       { base: G_POINT, pub: s.Xj, w: 0 }, { base: s.Yj, pub: s.bj, w: 0 },
@@ -191,11 +192,11 @@ export function roundBranches(s: RoundStatement): Branch[] {
 }
 
 /** Which branch of π_ij is real, from p_ij and d_i(←j). */
-export const roundBranchIndex = (pBit: number, dPrev: number): number => (dPrev === 0 ? 2 : pBit === 1 ? 0 : 1);
+export const roundBranchIndex = (pBit: number, dPrev: number): number => (dPrev === 1 ? 2 : pBit === 0 ? 0 : 1);
 
 /**
  * π_lose at the last deciding position j*: X_j* = x·G ∧ b_j* = x·Y_j*. Witness x_ij*.
- * Shows that b_ij* is a 0-cryptogram (d_ij* = 0); only a loser can prove it.
+ * Shows that b_ij* is a 1-cryptogram (d_ij* = 1); only a loser can prove it.
  */
 export function loseBranches(X: G1Point, Y: G1Point, b: G1Point): Branch[] {
   return [[{ base: G_POINT, pub: X, w: 0 }, { base: Y, pub: b, w: 0 }]];

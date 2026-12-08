@@ -5,11 +5,21 @@ import "./BLS12381.sol";
 import "./NIZK.sol";
 
 /**
- * @title Auction - decentralized sealed-bid auction (forward: highest bid wins)
- * @notice Per-bit commitments + modified AV-net, Stage-2-only with a virtual deciding
- *         position j = 0. BLS12-381 G1 via EIP-2537 (Prague) precompiles.
+ * @title Auction - decentralized sealed-bid reverse auction (lowest bid wins)
+ * @notice A purchaser buys an item or service; bidders are suppliers, and the purchaser pays
+ *         the lowest bid to its bidder. Per-bit commitments + modified AV-net, Stage-2-only with
+ *         a virtual deciding position j = 0. BLS12-381 G1 via EIP-2537 (Prague) precompiles.
  *         Notation follows the paper, written additively:
- *           X_ij = x_ij·G, R_ij = r_ij·G, b_ij = x_ij·R_ij (d_ij = 1) or x_ij·Y_ij (d_ij = 0).
+ *           X_ij = x_ij·G, R_ij = r_ij·G,
+ *           b_ij = x_ij·R_ij (0-cryptogram, d_ij = 0) or x_ij·Y_ij (1-cryptogram, d_ij = 1).
+ *
+ *         Reverse auction (min, as in SBRAC): d_ij = p_ij ∨ d_i(←j) with d_i0 = 0, so d_ij = 0
+ *         iff V_i is still in the race and its bit is 0. Only 1-cryptograms cancel, so
+ *         Σ_i b_ij = O iff every d_ij = 1: the AV-net computes T_j = AND_i d_ij, which is bit j of
+ *         the winning (lowest) bid. T_j = 0 marks a deciding position. Bids must be in
+ *         [1, 2^c − 2] (a winning bid of 2^c − 1 has no deciding position). The proof formulas are
+ *         those of the forward auction, except that π_ij checks the opposite committed bit in
+ *         branches 1 and 2.
  *         Every message is checked with a NIZK proof (see NIZK.sol and the statement builders
  *         below; utils/nizk.ts builds the same statements off-chain).
  *
@@ -31,13 +41,13 @@ contract Auction {
         BLS12381.G1Point B;
     }
 
-    /// @notice Lengths of the phases, in seconds (set by the seller at deploy time).
+    /// @notice Lengths of the phases, in seconds (set by the purchaser at deploy time).
     struct Periods {
         uint256 registration; // from deployment until all n bidders have registered
         uint256 round;        // per round j, from the moment round j opens
         uint256 reveal;       // for the winner's reveal, from the end of round c
         uint256 lose;         // for π_lose, from the reveal deadline (only if nobody revealed)
-        uint256 settle;       // for the winner's payment, from declareWinner
+        uint256 settle;       // for the purchaser's payment, from declareWinner
     }
 
     /// @notice Which timeout ended the auction.
@@ -48,7 +58,7 @@ contract Auction {
 
     // ============ Participants ============
 
-    address public seller;
+    address public purchaser;
     uint256 public deposit;
 
     /// @notice Number of bidders n (= whitelist length)
@@ -86,7 +96,7 @@ contract Auction {
     mapping(uint256 => BLS12381.G1Point[]) internal X;
     /// @dev R[i][j] = R_ij, j ∈ [0, c]
     mapping(uint256 => BLS12381.G1Point[]) internal R;
-    /// @dev b[i][j] = b_ij, j ∈ [0, c] (b[i][0] = virtual 1-cryptogram)
+    /// @dev b[i][j] = b_ij, j ∈ [0, c] (b[i][0] = virtual 0-cryptogram, d_i0 = 0)
     mapping(uint256 => mapping(uint256 => BLS12381.G1Point)) internal b;
     /// @dev Q[i][j] = 2·P_ij + X_ij, where P_ij = Σ_{k<i} X_kj. Then Y_ij = Q_ij − S_j in O(1).
     mapping(uint256 => BLS12381.G1Point[]) internal Q;
@@ -95,11 +105,12 @@ contract Auction {
 
     // ============ Rounds ============
 
-    /// @notice Winning bits T_0 … T_j, MSB-first; T[0] = 1 (virtual deciding position)
+    /// @notice Winning bits T_0 … T_j, MSB-first; T[0] = 0 (virtual deciding position).
+    ///         T_j = 0: some bidder still in the race has bit 0 (a deciding position).
     uint8[] public T;
     /// @notice Round in progress: 0 = registration, j ∈ [1, c] = round j, c + 1 = rounds finished
     uint256 public currentRound;
-    /// @notice ← : last deciding position so far (largest k < currentRound with T_k = 1).
+    /// @notice ← : last deciding position so far (largest k < currentRound with T_k = 0).
     ///         After all rounds this is j*.
     uint256 public lastDeciding;
     /// @notice lastRound[i]: latest round in which bidder i submitted (0 = none yet). Rounds only
@@ -117,7 +128,7 @@ contract Auction {
     bool public settled;
     bool public auctionEnded;
 
-    /// @notice lost[i]: bidder i proved with π_lose that b_ij* is a 0-cryptogram.
+    /// @notice lost[i]: bidder i proved with π_lose that b_ij* is a 1-cryptogram.
     mapping(uint256 => bool) public lost;
     /// @notice ETH each address can collect with withdraw().
     mapping(address => uint256) public owed;
@@ -135,8 +146,8 @@ contract Auction {
 
     // ============ Modifiers ============
 
-    modifier onlySeller() {
-        require(msg.sender == seller, "Only seller can call");
+    modifier onlyPurchaser() {
+        require(msg.sender == purchaser, "Only purchaser can call");
         _;
     }
 
@@ -158,10 +169,10 @@ contract Auction {
      *         The generator G is the fixed standard generator (BLS12381.generator()).
      */
     constructor(address[] memory _whitelist, Periods memory _periods) payable {
-        require(msg.value > 0, "Seller must deposit");
+        require(msg.value > 0, "Purchaser must deposit");
         require(_whitelist.length >= 2, "Need at least 2 bidders");
 
-        seller  = msg.sender;
+        purchaser = msg.sender;
         deposit = msg.value;
         n       = _whitelist.length;
 
@@ -173,15 +184,15 @@ contract Auction {
 
         // A zero or duplicate entry would make n larger than the number of addresses that can
         // register, so registration would never complete and the deposits would stay locked.
-        // The seller may not bid in its own auction.
+        // The purchaser may not bid in its own auction.
         for (uint256 k = 0; k < _whitelist.length; k++) {
             address a = _whitelist[k];
             require(a != address(0), "Zero address in whitelist");
-            require(a != msg.sender, "Seller cannot bid");
+            require(a != msg.sender, "Purchaser cannot bid");
             require(!whitelisted[a], "Duplicate in whitelist");
             whitelisted[a] = true;
         }
-        T.push(1); // T_0 = 1
+        T.push(0); // T_0 = 0
     }
 
     // ============ Phase 2: Register Bidders ============
@@ -191,7 +202,7 @@ contract Auction {
      * @param _epsilon    ε_ij for j ∈ [1, c]  (length c)
      * @param _X          X_ij for j ∈ [0, c]  (length c + 1)
      * @param _R          R_ij for j ∈ [0, c]  (length c + 1)
-     * @param _b0         b_i0 = x_i0·R_i0, the virtual 1-cryptogram
+     * @param _b0         b_i0 = x_i0·R_i0, the virtual 0-cryptogram (d_i0 = 0)
      * @param _keyProofs  π_key for j ∈ [0, c]; for j = 0 it also proves b_i0 = x_i0·R_i0 (π_0)
      * @param _bitProofs  π_bit for j ∈ [1, c]: ε_ij encodes 0 or 1
      */
@@ -207,7 +218,7 @@ contract Auction {
         require(whitelisted[msg.sender], "Not whitelisted");
         require(!joined[msg.sender], "Already registered");
         require(currentRound == 0, "Registration closed");
-        require(msg.value == deposit, "Must match seller deposit");
+        require(msg.value == deposit, "Must match purchaser deposit");
         require(_epsilon.length == BIT_LENGTH && _bitProofs.length == BIT_LENGTH, "Wrong number of commitments");
         require(
             _X.length == BIT_LENGTH + 1 && _R.length == BIT_LENGTH + 1 && _keyProofs.length == BIT_LENGTH + 1,
@@ -275,12 +286,12 @@ contract Auction {
 
     /**
      * @notice Submit b_ij for the current round j with π_ij. When all n bidders have submitted:
-     *           Σ_i b_ij == O  → T_j = 0
-     *           Σ_i b_ij != O  → T_j = 1, and j becomes the new deciding position ←
+     *           Σ_i b_ij == O  → T_j = 1 (every d_ij = 1)
+     *           Σ_i b_ij != O  → T_j = 0, and j becomes the new deciding position ←
      * @param _j        Bit position, must equal currentRound (1 = MSB).
      * @param _b        The cryptogram b_ij.
      * @param _epsilon  ε_ij (checked against the hash stored at registration).
-     * @param _proof    π_ij: b_ij encodes d_ij = p_ij ∧ d_i(←j).
+     * @param _proof    π_ij: b_ij encodes d_ij = p_ij ∨ d_i(←j).
      */
     function submitCryptogram(
         uint256 _j,
@@ -307,9 +318,9 @@ contract Auction {
         emit CryptogramSubmitted(_j, i);
 
         if (roundCount == n) {
-            uint8 T_j = BLS12381.isInfinity(roundSum) ? 0 : 1;
+            uint8 T_j = BLS12381.isInfinity(roundSum) ? 1 : 0;
             T.push(T_j);
-            if (T_j == 1) lastDeciding = _j;
+            if (T_j == 0) lastDeciding = _j;
             emit RoundCompleted(_j, T_j);
 
             delete roundSum;
@@ -340,7 +351,8 @@ contract Auction {
     // ============ Phase 4: Declare Winner ============
 
     /**
-     * @notice A bidder with d_ij* = 1 reveals r_ij* to prove b_ij* is a 1-cryptogram:
+     * @notice The lowest bidder has d_ij* = 0 (in the race with bit 0 at the last deciding
+     *         position). It reveals r_ij* to prove b_ij* is a 0-cryptogram (x·R):
      *           R_ij* == r·G  and  b_ij* == r·X_ij*
      *         Ties: the first valid claim wins.
      * @param _r  r_ij* of the caller.
@@ -363,8 +375,8 @@ contract Auction {
 
     /**
      * @notice π_lose: after the reveal deadline, if nobody revealed, a loser proves that its
-     *         b_ij* is a 0-cryptogram (X_ij* = x·G ∧ b_ij* = x·Y_ij*), i.e. d_ij* = 0. The winner
-     *         holds a 1-cryptogram at j* and cannot produce this proof.
+     *         b_ij* is a 1-cryptogram (X_ij* = x·G ∧ b_ij* = x·Y_ij*), i.e. d_ij* = 1. The winner
+     *         holds a 0-cryptogram at j* and cannot produce this proof.
      */
     function proveLoss(NIZK.Proof calldata _proof) external onlyBidder notEnded {
         require(currentRound == BIT_LENGTH + 1, "Rounds not finished");
@@ -386,7 +398,7 @@ contract Auction {
 
     /**
      * @notice After the loss window, if nobody revealed: every bidder that did not prove a loss
-     *         loses its deposit (some bidder holds the 1-cryptogram at j* and cannot prove a loss),
+     *         loses its deposit (some bidder holds the 0-cryptogram at j* and cannot prove a loss),
      *         everyone else is refunded, and the auction ends.
      */
     function timeoutReveal() external notEnded {
@@ -399,11 +411,11 @@ contract Auction {
     // ============ Phase 5: Settlement ============
 
     /**
-     * @notice The winner pays the winning price; losing bidders' deposits become withdrawable.
+     * @notice The purchaser pays the winning price into the contract (held until finalize);
+     *         losing bidders' deposits become withdrawable.
      */
-    function settle() external payable notEnded {
+    function settle() external payable onlyPurchaser notEnded {
         require(winner != address(0), "Winner not declared");
-        require(msg.sender == winner, "Only winner can settle");
         require(!settled, "Already settled");
         require(block.timestamp <= settleDeadline, "Settle deadline passed");
         require(msg.value == winningPrice, "Must pay winning price");
@@ -416,29 +428,37 @@ contract Auction {
     }
 
     /**
-     * @notice After the settle deadline, if the winner has not paid: the winner loses its deposit,
-     *         everyone else is refunded, and the auction ends.
+     * @notice After the settle deadline, if the purchaser has not paid: the purchaser loses its
+     *         deposit, which is split equally among the bidders (the remainder goes to the winner);
+     *         every bidder gets its own deposit back, and the auction ends.
      */
     function timeoutSettle() external notEnded {
         require(winner != address(0), "Winner not declared");
         require(!settled, "Already settled");
         require(block.timestamp > settleDeadline, "Deadline not reached");
-        _endAfterTimeout(Timeout.Settle);
+
+        auctionEnded = true;
+        uint256 total = joinedList.length;
+        uint256 share = deposit / total;
+        for (uint256 k = 0; k < total; k++) owed[joinedList[k]] += deposit + share;
+        owed[winner] += deposit - share * total;
+        emit Slashed(purchaser, Timeout.Settle);
+        emit TimedOut(Timeout.Settle);
     }
 
     // ============ Phase 6: Finalize ============
 
     /**
-     * @notice After delivering the item, the seller receives the winning price and their deposit;
-     *         the winner gets their deposit back (both via withdraw). No deadline: delivery is
-     *         off-chain and the seller is trusted for it.
+     * @notice The purchaser confirms delivery: the winner receives the winning price and its
+     *         deposit, the purchaser its deposit (both via withdraw). No deadline: delivery is
+     *         off-chain and the purchaser confirms it.
      */
-    function finalize() external onlySeller notEnded {
+    function finalize() external onlyPurchaser notEnded {
         require(settled, "Not settled");
 
         auctionEnded = true;
-        owed[seller] += deposit + winningPrice;
-        owed[winner] += deposit;
+        owed[winner] += deposit + winningPrice;
+        owed[purchaser] += deposit;
     }
 
     // ============ Payouts ============
@@ -482,7 +502,7 @@ contract Auction {
         return BLS12381.sub(Q[_i][_j], S[_j]);
     }
 
-    /// @notice T_0 … T_j so far (T_0 = 1).
+    /// @notice T_0 … T_j so far (T_0 = 0).
     function getT() external view returns (uint8[] memory) { return T; }
 
     function bidderCount() external view returns (uint256) { return joinedList.length; }
@@ -522,10 +542,10 @@ contract Auction {
         br[1][1] = _eq(eps.B, BLS12381.sub(eps.E, g), 0);
     }
 
-    /// @dev π_ij, witnesses (x_j, x_p, α_j), p = ←j:
-    ///      1: X_j=x_j·G ∧ b_j=x_j·R_j ∧ X_p=x_p·G ∧ b_p=x_p·R_p ∧ A=α·G ∧ E−G=α·B   (d = 1)
-    ///      2: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·R_p ∧ A=α·G ∧ E=α·B     (in race, p = 0)
-    ///      3: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·Y_p                     (already lost)
+    /// @dev π_ij for d_ij = p_ij ∨ d_i(←j), witnesses (x_j, x_p, α_j), p = ←j:
+    ///      1: X_j=x_j·G ∧ b_j=x_j·R_j ∧ X_p=x_p·G ∧ b_p=x_p·R_p ∧ A=α·G ∧ E=α·B     (in race, p_ij = 0 → d = 0)
+    ///      2: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·R_p ∧ A=α·G ∧ E−G=α·B   (in race, p_ij = 1 → d = 1)
+    ///      3: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·Y_p                     (already lost → d = 1)
     function _roundBranches(
         uint256 i,
         uint256 j,
@@ -547,7 +567,7 @@ contract Auction {
         br[0][2] = _eq(g, Xp, 1);
         br[0][3] = _eq(Rp, bp, 1);
         br[0][4] = _eq(g, eps.A, 2);
-        br[0][5] = _eq(eps.B, BLS12381.sub(eps.E, g), 2);
+        br[0][5] = _eq(eps.B, eps.E, 2);
 
         br[1] = new NIZK.Eq[](6);
         br[1][0] = _eq(g, Xj, 0);
@@ -555,7 +575,7 @@ contract Auction {
         br[1][2] = _eq(g, Xp, 1);
         br[1][3] = _eq(Rp, bp, 1);
         br[1][4] = _eq(g, eps.A, 2);
-        br[1][5] = _eq(eps.B, eps.E, 2);
+        br[1][5] = _eq(eps.B, BLS12381.sub(eps.E, g), 2);
 
         br[2] = new NIZK.Eq[](4);
         br[2][0] = _eq(g, Xj, 0);
@@ -577,9 +597,9 @@ contract Auction {
     /**
      * @dev End the auction after a timeout. Blamed bidders lose their deposit; it is split equally
      *      among the other registered bidders, and the remainder (all of it if every bidder is
-     *      blamed) goes to the seller. Everyone else gets their own deposit back. Giving slashed
-     *      deposits to the bidders, not the seller, means a seller colluding with a staller gains
-     *      nothing from aborting the auction.
+     *      blamed) goes to the purchaser. Everyone else gets their own deposit back. Giving slashed
+     *      deposits to the bidders, not the purchaser, means a purchaser colluding with a staller
+     *      gains nothing from aborting the auction (as in SBRAC: split among the other participants).
      */
     function _endAfterTimeout(Timeout phase) private {
         auctionEnded = true;
@@ -596,7 +616,7 @@ contract Auction {
             if (_isBlamed(phase, k)) emit Slashed(bidder, phase);
             else owed[bidder] += deposit + share;
         }
-        owed[seller] += deposit + slashed - share * (total - nBlamed);
+        owed[purchaser] += deposit + slashed - share * (total - nBlamed);
         emit TimedOut(phase);
     }
 
@@ -605,11 +625,10 @@ contract Auction {
     function _isBlamed(Timeout phase, uint256 k) private view returns (bool) {
         if (phase == Timeout.Round)  return lastRound[k] < currentRound; // no submission for this round
         if (phase == Timeout.Reveal) return !lost[k];                    // neither revealed nor proved a loss
-        if (phase == Timeout.Settle) return joinedList[k] == winner;     // winner did not pay
         return false;                                                    // registration: nobody
     }
 
-    /// @dev Winning price from T_1 … T_c (MSB-first).
+    /// @dev Winning (lowest) price from T_1 … T_c (MSB-first).
     function _bitsToPrice() private view returns (uint256 price) {
         for (uint256 j = 1; j <= BIT_LENGTH; j++) {
             price = (price << 1) | T[j];

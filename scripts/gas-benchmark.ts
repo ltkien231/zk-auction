@@ -32,18 +32,18 @@ function stats(xs: bigint[]): Stats {
   };
 }
 
-/** Deterministic bids in [1, 2^c − 1] (LCG), so runs are comparable. */
+/** Deterministic bids in [1, 2^c − 2] (LCG), so runs are comparable. */
 function bidsFor(n: number): number[] {
   let s = 12345 + n;
   return Array.from({ length: n }, () => {
     s = (s * 1103515245 + 12345) % 2 ** 31;
-    return 1 + (s % (2 ** c - 1));
+    return 1 + (s % (2 ** c - 2));
   });
 }
 
 async function runOnce(n: number) {
   const publicClient = await hre.viem.getPublicClient();
-  const [seller, ...rest] = await hre.viem.getWalletClients();
+  const [purchaser, ...rest] = await hre.viem.getWalletClients();
   if (rest.length < n) throw new Error(`Need ${n + 1} accounts, have ${rest.length + 1}`);
   const wallets = rest.slice(0, n);
 
@@ -107,11 +107,11 @@ async function runOnce(n: number) {
 
   // Phases 5–6
   const price = await auction.read.winningPrice();
-  const settleGas = await gasOf(await auction.write.settle({ account: wallets[w].account, value: price }));
-  const finalizeGas = await gasOf(await auction.write.finalize({ account: seller.account }));
-  // Every party collects its payout (losers: deposit; seller: deposit + price; winner: deposit).
+  const settleGas = await gasOf(await auction.write.settle({ account: purchaser.account, value: price }));
+  const finalizeGas = await gasOf(await auction.write.finalize({ account: purchaser.account }));
+  // Every party collects its payout (losers: deposit; winner: deposit + price; purchaser: deposit).
   const withdrawGas: bigint[] = [];
-  for (const acct of [seller, ...wallets]) {
+  for (const acct of [purchaser, ...wallets]) {
     withdrawGas.push(await gasOf(await auction.write.withdraw({ account: acct.account })));
   }
   const withdraw = stats(withdrawGas);
@@ -165,6 +165,7 @@ async function main() {
   lines.push(`- Calldata: addBidder ${fmt(rows[0].addCalldata)} bytes (ε, X, R, b_i0, π_key ×(c+1), π_bit ×c); submitCryptogram ${fmt(rows[0].submitCalldata)} bytes (b_ij, ε_ij, π_ij).`);
   lines.push("- addBidder verifies c + 1 key proofs (2 equations each, 3 at j = 0) and c bit proofs (4 equations); submitCryptogram verifies one 1-out-of-3 round proof (16 equations). Each equation is one 2-term G1MSM.");
   lines.push("- submitCryptogram costs depend on the position within a round, not on the bid: the first submitter writes roundSum into empty storage (4 slots, zero → non-zero); the closing submitter computes T_j and deletes roundSum, whose storage refund makes it cheaper than a middle submission even though it does more work (and in round c it also computes the winning price).");
+  lines.push("- Reverse auction (lowest bid wins): the purchaser pays the winning price in settle; finalize releases it to the winner.");
   lines.push("- settle credits n − 1 losing deposits in one transaction (one storage write each), so it grows linearly with n. Payouts are collected with withdraw (n + 1 calls, included in the whole-auction total).");
   lines.push("- Deadlines (registration, round, reveal, π_lose window, settle) are set but never reached here; timeouts, proveLoss and slashing are not part of the happy path.");
   const minOf = (xs: bigint[]) => xs.reduce((a, b) => (b < a ? b : a));
