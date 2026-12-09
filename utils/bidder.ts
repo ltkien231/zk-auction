@@ -1,7 +1,8 @@
+import { Hex, encodeAbiParameters, keccak256 } from "viem";
 import { BIT_LENGTH, CURVE } from "./constants";
 import { G1Point, G1PointViem, pointToViem, viemToPoint } from "./math";
 import {
-  BidderSecret, BidderRegistration, Epsilon, computeRound, computeY, createBidder, prevDecidingPosition,
+  BidderSecret, BidderRegistration, Epsilon, computeQ, computeRound, computeY, createBidder, prevDecidingPosition,
 } from "./protocol";
 import {
   OrProof, ProofContext, TAGS, bitBranches, keyBranches, loseBranches, proveOr, roundBranches, roundBranchIndex,
@@ -20,10 +21,57 @@ export type RegistrationViem = {
   bitProofs: OrProof[];    // π_bit at index j − 1, j ∈ [1, c]
 };
 
+/** Keys of one bidder at one position j (contract struct Keys): X_ij, R_ij, Q_ij. */
+export type KeysViem = { X: G1PointViem; R: G1PointViem; Q: G1PointViem };
+/**
+ * Opening of the contract's stored hashes at one position p (contract struct Opening):
+ * keys, keccak256(abi.encode(ε_ip)) (zero for p = 0) and b_ip.
+ */
+export type OpeningViem = { keys: KeysViem; epsilonHash: Hex; b: G1PointViem };
+
 /** One round's submission as points. */
 export type RoundSubmission = { b: G1Point; epsilon: Epsilon; proof: OrProof };
-/** One round's submission in viem format, ready for submitCryptogram. */
-export type RoundSubmissionViem = { b: G1PointViem; epsilon: EpsilonViem; proof: OrProof };
+/** One round's submission in viem format: submitCryptogram(j, b, epsilon, keys, prev, proof). */
+export type RoundSubmissionViem = {
+  b: G1PointViem; epsilon: EpsilonViem; keys: KeysViem; prev: OpeningViem; proof: OrProof;
+};
+
+const POINT_ABI = [
+  { name: "x_a", type: "bytes32" }, { name: "x_b", type: "bytes32" },
+  { name: "y_a", type: "bytes32" }, { name: "y_b", type: "bytes32" },
+] as const;
+/** ABI of the contract struct Epsilon, for abi.encode(ε_ij). */
+export const EPSILON_ABI = [{
+  type: "tuple",
+  components: [
+    { name: "E", type: "tuple", components: POINT_ABI },
+    { name: "A", type: "tuple", components: POINT_ABI },
+    { name: "B", type: "tuple", components: POINT_ABI },
+  ],
+}] as const;
+
+const ZERO_HASH: Hex = `0x${"00".repeat(32)}`;
+
+/** keccak256(abi.encode(ε_ij)), as stored by the contract inside keyHash[i][j]. */
+export const epsilonHash = (e: EpsilonViem): Hex => keccak256(encodeAbiParameters(EPSILON_ABI, [e]));
+
+/** A BidderAdded event as decoded by viem (only the fields used here). */
+export type BidderAddedLog = { args: { index?: bigint; X?: readonly G1PointViem[] } };
+
+/**
+ * X columns from the contract's BidderAdded events: cols[j][i] = X_ij for j ∈ [0, c], bidders in
+ * registration order. The contract stores only hashes of the keys, so this replaces a storage getter.
+ */
+export function xColumns(logs: readonly BidderAddedLog[]): G1Point[][] {
+  const rows: G1Point[][] = [];
+  for (const { args } of logs) {
+    if (args.index === undefined || args.X === undefined) throw new Error("Incomplete BidderAdded event");
+    rows[Number(args.index)] = args.X.map((p) => viemToPoint(p));
+  }
+  if (rows.length === 0) return [];
+  for (let i = 0; i < rows.length; i++) if (!rows[i]) throw new Error(`Missing BidderAdded event for index ${i}`);
+  return rows[0].map((_, j) => rows.map((row) => row[j]));
+}
 
 /** A G1 point as returned by the contract (named struct or flat 4-tuple). */
 type ViemPointLike = Parameters<typeof viemToPoint>[0];
@@ -131,8 +179,8 @@ export class Bidder {
   /**
    * Compute b_ij and π_ij for round j. Rounds must be called in order j = 1, 2, …, c.
    * @param j   bit position, j ∈ [1, c]
-   * @param Xj  X_kj of every bidder k, in registration order (contract: getXColumn(j))
-   * @param Xp  X_kp of every bidder k for p = ←j (contract: getXColumn(lastDeciding))
+   * @param Xj  X_kj of every bidder k, in registration order (xColumns(BidderAdded events)[j])
+   * @param Xp  X_kp of every bidder k for p = ←j (column at lastDeciding)
    * @param T   winning-bit history T_0 … T_{j−1}, with T_0 = 0
    * Pass decoded points when calling for many bidders, to decode each column once.
    */
@@ -171,10 +219,42 @@ export class Bidder {
     return { b, epsilon: eps, proof };
   }
 
-  /** Same as roundPoints, viem-encoded for submitCryptogram(j, b, epsilon, proof). */
+  /**
+   * Same as roundPoints, viem-encoded for submitCryptogram(j, b, epsilon, keys, prev, proof),
+   * with the keys at j and the opening at ←j that the contract checks against its hashes.
+   */
   round(j: number, Xj: readonly PointLike[], Xp: readonly PointLike[], T: readonly number[]): RoundSubmissionViem {
     const { b, epsilon, proof } = this.roundPoints(j, Xj, Xp, T);
-    return { b: pointToViem(b), epsilon: epsilonToViem(epsilon), proof };
+    const p = prevDecidingPosition(T, j);
+    return {
+      b: pointToViem(b), epsilon: epsilonToViem(epsilon), keys: this.keys(j, Xj), prev: this.opening(p, Xp), proof,
+    };
+  }
+
+  // ─── Openings of the contract's hashes ────────────────────────────────────
+
+  /**
+   * Keys at position j (X_ij, R_ij, Q_ij) for the contract.
+   * @param Xj  X_kj of every bidder k, in registration order (at least up to this bidder)
+   */
+  keys(j: number, Xj: readonly PointLike[]): KeysViem {
+    const i = this.index;
+    const col = Xj.map(toPoint);
+    if (col.length <= i || !col[i].equals(this.reg.X[j])) throw new Error(`Xj[${i}] is not this bidder's X_ij`);
+    return { X: pointToViem(this.reg.X[j]), R: pointToViem(this.reg.R[j]), Q: pointToViem(computeQ(col, i)) };
+  }
+
+  /**
+   * Opening at a position p this bidder has already submitted (or p = 0): keys, ε hash and b_ip.
+   * @param Xp  X_kp of every bidder k, in registration order
+   */
+  opening(p: number, Xp: readonly PointLike[]): OpeningViem {
+    if (p < 0 || p >= this.b.length) throw new Error(`No cryptogram at position ${p}`);
+    return {
+      keys: this.keys(p, Xp),
+      epsilonHash: p === 0 ? ZERO_HASH : epsilonHash(epsilonToViem(this.reg.epsilon[p - 1])),
+      b: pointToViem(this.b[p]),
+    };
   }
 
   // ─── Phase 4: winner reveal ───────────────────────────────────────────────
@@ -184,7 +264,7 @@ export class Bidder {
     return this.d[jStar] === 0;
   }
 
-  /** r_ij* for declareWinner. Throws if this bidder did not win (the reveal would fail on-chain). */
+  /** r_ij* for declareWinner(r, opening(jStar, X column)). Throws if this bidder did not win. */
   reveal(jStar: number): bigint {
     if (this.d.length !== this.c + 1) throw new Error("Auction rounds not finished");
     if (!this.isWinner(jStar)) throw new Error("Not a winner at the last deciding position");
@@ -192,10 +272,10 @@ export class Bidder {
   }
 
   /**
-   * π_lose for proveLoss: b_ij* is a 1-cryptogram. Only after the rounds; throws for a winner
+   * π_lose for proveLoss(proof, opening(jStar, XjStar)): b_ij* is a 1-cryptogram. Only after the rounds; throws for a winner
    * (d_ij* = 0), whose proof would fail on-chain.
    * @param jStar  last deciding position (contract: lastDeciding)
-   * @param XjStar X_kj* of every bidder k, in registration order (contract: getXColumn(jStar))
+   * @param XjStar X_kj* of every bidder k, in registration order (column at jStar)
    */
   proveLoss(jStar: number, XjStar: readonly PointLike[]): OrProof {
     if (this.d.length !== this.c + 1) throw new Error("Auction rounds not finished");

@@ -78,6 +78,16 @@ export function computeY(Xj: readonly G1Point[], i: number): G1Point {
   return Y;
 }
 
+/**
+ * Q_ij = 2·Σ_{k<i} X_kj + X_ij, the value the contract hashes at registration (Y_ij = Q_ij − S_j).
+ * Only the X_kj of bidders registered before V_i (and V_i itself) are used.
+ */
+export function computeQ(Xj: readonly G1Point[], i: number): G1Point {
+  let P = G_ZERO;
+  for (let k = 0; k < i; k++) P = pointAdd(P, Xj[k]);
+  return pointAdd(pointAdd(P, P), Xj[i]);
+}
+
 /** ←j: largest k < j with T_k = 0, i.e. the latest deciding position (T[0] = 0, so the result is at least 0). */
 export function prevDecidingPosition(T: readonly number[], j: number): number {
   for (let k = j - 1; k > 0; k--) if (T[k] === 0) return k;

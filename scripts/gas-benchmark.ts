@@ -10,7 +10,7 @@
 import hre from "hardhat";
 import { mkdirSync, writeFileSync } from "fs";
 import { getAddress, parseEther, Hex } from "viem";
-import { Bidder, BIT_LENGTH, viemToPoint, lastDecidingPosition } from "../utils";
+import { Bidder, BIT_LENGTH, lastDecidingPosition, xColumns } from "../utils";
 
 const c = BIT_LENGTH;
 const DEPOSIT = parseEther("1");
@@ -79,17 +79,20 @@ async function runOnce(n: number) {
     bidders[k].setIndex(Number(await auction.read.bidderIndex([wallets[k].account.address])));
   }
 
+  // X columns from the BidderAdded events (the contract stores only hashes of the keys).
+  const cols = xColumns(await auction.getEvents.BidderAdded({}, { fromBlock: 0n }));
+
   // Phase 3
   const submitFirst: bigint[] = [];   // first submission of a round: writes roundSum from zero
   const submitMiddle: bigint[] = [];  // neither first nor last (exists only for n ≥ 3)
   const submitClosing: bigint[] = []; // last submission: computes T_j and clears roundSum (refund)
   for (let j = 1; j <= c; j++) {
-    const Xj = (await auction.read.getXColumn([BigInt(j)])).map(viemToPoint);
-    const Xp = (await auction.read.getXColumn([await auction.read.lastDeciding()])).map(viemToPoint);
+    const Xj = cols[j];
+    const Xp = cols[Number(await auction.read.lastDeciding())];
     const T = (await auction.read.getT()).map(Number);
     for (let k = 0; k < n; k++) {
       const s = bidders[k].round(j, Xj, Xp, T);
-      const hash = await auction.write.submitCryptogram([BigInt(j), s.b, s.epsilon, s.proof], {
+      const hash = await auction.write.submitCryptogram([BigInt(j), s.b, s.epsilon, s.keys, s.prev, s.proof], {
         account: wallets[k].account,
       });
       if (j === 1 && k === 0) submitCalldata = await inputBytes(hash);
@@ -102,7 +105,9 @@ async function runOnce(n: number) {
   const jStar = lastDecidingPosition(T);
   const w = bidders.findIndex((v) => v.isWinner(jStar));
   const declareGas = await gasOf(
-    await auction.write.declareWinner([bidders[w].reveal(jStar)], { account: wallets[w].account }),
+    await auction.write.declareWinner([bidders[w].reveal(jStar), bidders[w].opening(jStar, cols[jStar])], {
+      account: wallets[w].account,
+    }),
   );
 
   // Phases 5–6
@@ -162,7 +167,8 @@ async function main() {
   }
 
   lines.push("", "## Notes", "");
-  lines.push(`- Calldata: addBidder ${fmt(rows[0].addCalldata)} bytes (ε, X, R, b_i0, π_key ×(c+1), π_bit ×c); submitCryptogram ${fmt(rows[0].submitCalldata)} bytes (b_ij, ε_ij, π_ij).`);
+  lines.push("- Storage holds hashes, not points: keyHash[i][j] = keccak(X_ij, R_ij, Q_ij, keccak(ε_ij)) for j ∈ [0, c], and two cryptogram hashes per bidder (latest, and at the latest deciding position). Each call passes the points it needs in calldata (keys at j, opening at ←j or j*); X and R are emitted in BidderAdded, b_ij in CryptogramSubmitted.");
+  lines.push(`- Calldata: addBidder ${fmt(rows[0].addCalldata)} bytes (ε, X, R, b_i0, π_key ×(c+1), π_bit ×c); submitCryptogram ${fmt(rows[0].submitCalldata)} bytes (b_ij, ε_ij, keys at j, opening at ←j, π_ij).`);
   lines.push("- addBidder verifies c + 1 key proofs (2 equations each, 3 at j = 0) and c bit proofs (4 equations); submitCryptogram verifies one 1-out-of-3 round proof (16 equations). Each equation is one 2-term G1MSM.");
   lines.push("- submitCryptogram costs depend on the position within a round, not on the bid: the first submitter writes roundSum into empty storage (4 slots, zero → non-zero); the closing submitter computes T_j and deletes roundSum, whose storage refund makes it cheaper than a middle submission even though it does more work (and in round c it also computes the winning price).");
   lines.push("- Reverse auction (lowest bid wins): the purchaser pays the winning price in settle; finalize releases it to the winner.");
@@ -172,7 +178,7 @@ async function main() {
   const maxOf = (xs: bigint[]) => xs.reduce((a, b) => (b > a ? b : a));
   lines.push(`- Range over all runs: addBidder ${fmt(minOf(rows.map((r) => r.add.min)))}–${fmt(maxOf(rows.map((r) => r.add.max)))}, ` +
     `submitCryptogram ${fmt(minOf(rows.map((r) => r.allSubmits.min)))}–${fmt(maxOf(rows.map((r) => r.allSubmits.max)))}.`);
-  lines.push("- The no-NIZK baseline (solc without optimizer) is in gas/baseline.md.");
+  lines.push("- The no-NIZK baseline (solc without optimizer) is in gas/baseline.md; the version that stores the points (branch feature/seal) is in gas/nizk-storage.md.");
   lines.push("- deploy grows with n because the constructor stores the whitelist (one storage slot per address).");
 
   mkdirSync("gas", { recursive: true });

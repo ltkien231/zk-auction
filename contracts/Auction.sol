@@ -23,6 +23,13 @@ import "./NIZK.sol";
  *         Every message is checked with a NIZK proof (see NIZK.sol and the statement builders
  *         below; utils/nizk.ts builds the same statements off-chain).
  *
+ *         Storage holds hashes, not points: per bidder and position one hash of the keys
+ *         (X_ij, R_ij, Q_ij) and of ε_ij, and per bidder the hashes of two cryptograms (the latest
+ *         one and the one at the latest deciding position, the only ones a later proof needs).
+ *         Each call passes the points it needs in calldata (an Opening), and the contract checks
+ *         them against the stored hashes. The points are public in the addBidder calldata and in
+ *         the events BidderAdded (X, R) and CryptogramSubmitted (b_ij).
+ *
  *         Every phase that waits for a party has a deadline. When it passes, anyone can call the
  *         matching timeout: the parties that did not act lose their deposit, everyone else is
  *         refunded, and the auction ends (registration, rounds, reveal, settle; finalize has none).
@@ -48,6 +55,22 @@ contract Auction {
         uint256 reveal;       // for the winner's reveal, from the end of round c
         uint256 lose;         // for π_lose, from the reveal deadline (only if nobody revealed)
         uint256 settle;       // for the purchaser's payment, from declareWinner
+    }
+
+    /// @notice Keys of one bidder at one position j: X_ij, R_ij and Q_ij = 2·P_ij + X_ij, where
+    ///         P_ij = Σ_{k<i} X_kj (column sum at the time V_i registered). Then Y_ij = Q_ij − S_j.
+    struct Keys {
+        BLS12381.G1Point X;
+        BLS12381.G1Point R;
+        BLS12381.G1Point Q;
+    }
+
+    /// @notice Opening of the stored hashes of one bidder at one position p: its keys, the hash
+    ///         of ε_ip (bytes32(0) for p = 0) and its cryptogram b_ip.
+    struct Opening {
+        Keys keys;
+        bytes32 epsilonHash;
+        BLS12381.G1Point b;
     }
 
     /// @notice Which timeout ended the auction.
@@ -89,17 +112,14 @@ contract Auction {
 
     // ============ Bulletin Board ============
 
-    /// @dev epsilonHash[i][j] = keccak256(abi.encode(ε_ij)), j ∈ [1, c]. The full ε_ij is in the
-    ///      addBidder calldata and is passed again with each round's proof.
-    mapping(uint256 => mapping(uint256 => bytes32)) public epsilonHash;
-    /// @dev X[i][j] = X_ij, j ∈ [0, c]
-    mapping(uint256 => BLS12381.G1Point[]) internal X;
-    /// @dev R[i][j] = R_ij, j ∈ [0, c]
-    mapping(uint256 => BLS12381.G1Point[]) internal R;
-    /// @dev b[i][j] = b_ij, j ∈ [0, c] (b[i][0] = virtual 0-cryptogram, d_i0 = 0)
-    mapping(uint256 => mapping(uint256 => BLS12381.G1Point)) internal b;
-    /// @dev Q[i][j] = 2·P_ij + X_ij, where P_ij = Σ_{k<i} X_kj. Then Y_ij = Q_ij − S_j in O(1).
-    mapping(uint256 => BLS12381.G1Point[]) internal Q;
+    /// @notice keyHash[i][j] = keccak256(abi.encode(Keys_ij, keccak256(abi.encode(ε_ij)))),
+    ///         j ∈ [0, c], with bytes32(0) in place of the ε hash for j = 0.
+    mapping(uint256 => mapping(uint256 => bytes32)) public keyHash;
+    /// @notice keccak256(abi.encode(b_ij)) of bidder i's latest cryptogram (b_i0 after registration).
+    mapping(uint256 => bytes32) public lastCgHash;
+    /// @notice keccak256(abi.encode(b_ip)) of bidder i's cryptogram at p = ← of its latest round.
+    ///         Together with lastCgHash this covers every b_ip a later proof refers to.
+    mapping(uint256 => bytes32) public decidingCgHash;
     /// @dev S[j] = Σ_k X_kj (column sum, final once registration closes)
     mapping(uint256 => BLS12381.G1Point) internal S;
 
@@ -135,9 +155,10 @@ contract Auction {
 
     // ============ Events ============
 
-    event BidderAdded(address indexed bidder, uint256 index);
+    /// @notice X_ij and R_ij for j ∈ [0, c]; clients compute Y_ij (and Q_ij) from the X columns.
+    event BidderAdded(address indexed bidder, uint256 index, BLS12381.G1Point[] X, BLS12381.G1Point[] R);
     event RoundStarted(uint256 indexed j, uint256 deadline);
-    event CryptogramSubmitted(uint256 indexed j, uint256 indexed index);
+    event CryptogramSubmitted(uint256 indexed j, uint256 indexed index, BLS12381.G1Point b);
     event RoundCompleted(uint256 indexed j, uint8 T_j);
     event WinnerDeclared(address indexed winner, uint256 winningPrice);
     event LossProved(address indexed bidder);
@@ -234,21 +255,10 @@ contract Auction {
         joined[msg.sender]      = true;
         joinedList.push(msg.sender);
 
-        for (uint256 j = 0; j <= BIT_LENGTH; j++) {
-            BLS12381.G1Point memory Xj = _X[j];
-            X[i].push(Xj);
-            R[i].push(_R[j]);
-            // Q_ij = 2·P_ij + X_ij with P_ij = current column sum; then S_j += X_ij
-            BLS12381.G1Point memory P = S[j];
-            Q[i].push(BLS12381.add(BLS12381.add(P, P), Xj));
-            S[j] = BLS12381.add(P, Xj);
-        }
-        for (uint256 j = 1; j <= BIT_LENGTH; j++) {
-            epsilonHash[i][j] = keccak256(abi.encode(_epsilon[j - 1]));
-        }
-        b[i][0] = _b0;
+        _storeKeys(i, _epsilon, _X, _R);
+        lastCgHash[i] = keccak256(abi.encode(_b0));
 
-        emit BidderAdded(msg.sender, i);
+        emit BidderAdded(msg.sender, i, _X, _R);
 
         if (joinedList.length == n) {
             currentRound  = 1;
@@ -278,6 +288,24 @@ contract Auction {
         require(NIZK.verify(NIZK.TAG_KEY, msg.sender, j, 0, _keyBranches(j, Xj, Rj, b0), proof), "Invalid key proof");
     }
 
+    /// @dev keyHash[i][j] for j ∈ [0, c], with Q_ij = 2·P_ij + X_ij, where P_ij is the current
+    ///      column sum S_j; then S_j += X_ij.
+    function _storeKeys(
+        uint256 i,
+        Epsilon[] calldata eps,
+        BLS12381.G1Point[] calldata Xs,
+        BLS12381.G1Point[] calldata Rs
+    ) private {
+        for (uint256 j = 0; j <= BIT_LENGTH; j++) {
+            BLS12381.G1Point memory Xj = Xs[j];
+            BLS12381.G1Point memory P = S[j];
+            Keys memory k = Keys(Xj, Rs[j], BLS12381.add(BLS12381.add(P, P), Xj));
+            S[j] = BLS12381.add(P, Xj);
+            bytes32 eh = j == 0 ? bytes32(0) : keccak256(abi.encode(eps[j - 1]));
+            keyHash[i][j] = keccak256(abi.encode(k, eh));
+        }
+    }
+
     function _verifyBit(uint256 j, Epsilon memory eps, NIZK.Proof calldata proof) private view {
         require(NIZK.verify(NIZK.TAG_BIT, msg.sender, j, 0, _bitBranches(eps), proof), "Invalid bit proof");
     }
@@ -291,12 +319,16 @@ contract Auction {
      * @param _j        Bit position, must equal currentRound (1 = MSB).
      * @param _b        The cryptogram b_ij.
      * @param _epsilon  ε_ij (checked against the hash stored at registration).
+     * @param _keys     X_ij, R_ij, Q_ij (checked with ε_ij against keyHash[i][j]).
+     * @param _prev     Opening at ←j: keys, ε hash and b_i(←j) (checked against the stored hashes).
      * @param _proof    π_ij: b_ij encodes d_ij = p_ij ∨ d_i(←j).
      */
     function submitCryptogram(
         uint256 _j,
         BLS12381.G1Point calldata _b,
         Epsilon calldata _epsilon,
+        Keys calldata _keys,
+        Opening calldata _prev,
         NIZK.Proof calldata _proof
     ) external onlyBidder notEnded {
         require(currentRound >= 1 && currentRound <= BIT_LENGTH, "Not in a round");
@@ -305,17 +337,25 @@ contract Auction {
 
         uint256 i = bidderIndex[msg.sender];
         require(lastRound[i] < _j, "Already submitted");
-        require(keccak256(abi.encode(_epsilon)) == epsilonHash[i][_j], "Commitment mismatch");
+        uint256 p = lastDeciding;
         require(
-            NIZK.verify(NIZK.TAG_ROUND, msg.sender, _j, lastDeciding, _roundBranches(i, _j, lastDeciding, _b, _epsilon), _proof),
+            keccak256(abi.encode(_keys, keccak256(abi.encode(_epsilon)))) == keyHash[i][_j],
+            "Commitment mismatch"
+        );
+        bytes32 bpHash = _checkOpening(i, p, _prev);
+        require(
+            NIZK.verify(NIZK.TAG_ROUND, msg.sender, _j, p, _roundBranches(_j, p, _b, _epsilon, _keys, _prev), _proof),
             "Invalid round proof"
         );
 
+        // V_i submits in every round, so lastRound[i] = j − 1 here. If j − 1 was deciding, b_i(j−1)
+        // becomes the cryptogram at the deciding position for the following rounds.
+        if (p == _j - 1) decidingCgHash[i] = bpHash;
+        lastCgHash[i] = keccak256(abi.encode(_b));
         lastRound[i] = _j;
-        b[i][_j] = _b;
         roundSum = BLS12381.add(roundSum, _b);
         roundCount += 1;
-        emit CryptogramSubmitted(_j, i);
+        emit CryptogramSubmitted(_j, i, _b);
 
         if (roundCount == n) {
             uint8 T_j = BLS12381.isInfinity(roundSum) ? 1 : 0;
@@ -355,18 +395,19 @@ contract Auction {
      *         position). It reveals r_ij* to prove b_ij* is a 0-cryptogram (x·R):
      *           R_ij* == r·G  and  b_ij* == r·X_ij*
      *         Ties: the first valid claim wins.
-     * @param _r  r_ij* of the caller.
+     * @param _r     r_ij* of the caller.
+     * @param _open  the caller's opening at j* (keys, ε hash, b_ij*).
      */
-    function declareWinner(uint256 _r) external onlyBidder notEnded {
+    function declareWinner(uint256 _r, Opening calldata _open) external onlyBidder notEnded {
         require(currentRound == BIT_LENGTH + 1, "Rounds not finished");
         require(winner == address(0), "Winner already declared");
         require(block.timestamp <= revealDeadline, "Reveal deadline passed");
         uint256 jStar = lastDeciding;
         require(jStar > 0, "No deciding position");
 
-        uint256 i = bidderIndex[msg.sender];
-        require(BLS12381.eq(BLS12381.scalarMul(BLS12381.generator(), _r), R[i][jStar]), "Invalid reveal");
-        require(BLS12381.eq(BLS12381.scalarMul(X[i][jStar], _r), b[i][jStar]), "Invalid reveal");
+        _checkOpening(bidderIndex[msg.sender], jStar, _open);
+        require(BLS12381.eq(BLS12381.scalarMul(BLS12381.generator(), _r), _open.keys.R), "Invalid reveal");
+        require(BLS12381.eq(BLS12381.scalarMul(_open.keys.X, _r), _open.b), "Invalid reveal");
 
         winner = msg.sender;
         settleDeadline = block.timestamp + settlePeriod;
@@ -378,7 +419,7 @@ contract Auction {
      *         b_ij* is a 1-cryptogram (X_ij* = x·G ∧ b_ij* = x·Y_ij*), i.e. d_ij* = 1. The winner
      *         holds a 0-cryptogram at j* and cannot produce this proof.
      */
-    function proveLoss(NIZK.Proof calldata _proof) external onlyBidder notEnded {
+    function proveLoss(NIZK.Proof calldata _proof, Opening calldata _open) external onlyBidder notEnded {
         require(currentRound == BIT_LENGTH + 1, "Rounds not finished");
         require(winner == address(0), "Winner already declared");
         require(block.timestamp > revealDeadline, "Loss window not open");
@@ -387,8 +428,9 @@ contract Auction {
         uint256 i = bidderIndex[msg.sender];
         require(!lost[i], "Loss already proved");
         uint256 jStar = lastDeciding;
+        _checkOpening(i, jStar, _open);
         require(
-            NIZK.verify(NIZK.TAG_LOSE, msg.sender, jStar, 0, _loseBranches(i, jStar), _proof),
+            NIZK.verify(NIZK.TAG_LOSE, msg.sender, jStar, 0, _loseBranches(jStar, _open), _proof),
             "Invalid loss proof"
         );
 
@@ -482,24 +524,12 @@ contract Auction {
         return _j >= 1 && lastRound[_i] >= _j;
     }
 
-    /// @notice X_kj of every registered bidder k for a fixed j (what a bidder needs for Y_ij).
-    function getXColumn(uint256 _j) external view returns (BLS12381.G1Point[] memory col) {
-        uint256 total = joinedList.length;
-        col = new BLS12381.G1Point[](total);
-        for (uint256 k = 0; k < total; k++) col[k] = X[k][_j];
-    }
+    /// @notice S_j = Σ_k X_kj (final once registration closes).
+    function getS(uint256 _j) external view returns (BLS12381.G1Point memory) { return S[_j]; }
 
-    function getX(uint256 _i) external view returns (BLS12381.G1Point[] memory) { return X[_i]; }
-
-    function getR(uint256 _i) external view returns (BLS12381.G1Point[] memory) { return R[_i]; }
-
-    function getCryptogram(uint256 _i, uint256 _j) external view returns (BLS12381.G1Point memory) {
-        return b[_i][_j];
-    }
-
-    /// @notice Y_ij as the contract computes it (Q_ij − S_j); final once registration closes.
-    function getY(uint256 _i, uint256 _j) public view returns (BLS12381.G1Point memory) {
-        return BLS12381.sub(Q[_i][_j], S[_j]);
+    /// @notice Y_ij as the contract computes it from Q_ij: Q_ij − S_j.
+    function getY(BLS12381.G1Point calldata _Q, uint256 _j) external view returns (BLS12381.G1Point memory) {
+        return BLS12381.sub(_Q, S[_j]);
     }
 
     /// @notice T_0 … T_j so far (T_0 = 0).
@@ -547,52 +577,62 @@ contract Auction {
     ///      2: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·R_p ∧ A=α·G ∧ E−G=α·B   (in race, p_ij = 1 → d = 1)
     ///      3: X_j=x_j·G ∧ b_j=x_j·Y_j ∧ X_p=x_p·G ∧ b_p=x_p·Y_p                     (already lost → d = 1)
     function _roundBranches(
-        uint256 i,
         uint256 j,
         uint256 p,
         BLS12381.G1Point memory bj,
-        Epsilon memory eps
+        Epsilon memory eps,
+        Keys memory kj,
+        Opening memory prev
     ) private view returns (NIZK.Eq[][] memory br) {
         BLS12381.G1Point memory g  = BLS12381.generator();
-        BLS12381.G1Point memory Xj = X[i][j];
-        BLS12381.G1Point memory Yj = getY(i, j);
-        BLS12381.G1Point memory Xp = X[i][p];
-        BLS12381.G1Point memory Rp = R[i][p];
-        BLS12381.G1Point memory bp = b[i][p];
+        BLS12381.G1Point memory Yj = BLS12381.sub(kj.Q, S[j]);
+        BLS12381.G1Point memory Yp = BLS12381.sub(prev.keys.Q, S[p]);
 
         br = new NIZK.Eq[][](3);
         br[0] = new NIZK.Eq[](6);
-        br[0][0] = _eq(g, Xj, 0);
-        br[0][1] = _eq(R[i][j], bj, 0);
-        br[0][2] = _eq(g, Xp, 1);
-        br[0][3] = _eq(Rp, bp, 1);
+        br[0][0] = _eq(g, kj.X, 0);
+        br[0][1] = _eq(kj.R, bj, 0);
+        br[0][2] = _eq(g, prev.keys.X, 1);
+        br[0][3] = _eq(prev.keys.R, prev.b, 1);
         br[0][4] = _eq(g, eps.A, 2);
         br[0][5] = _eq(eps.B, eps.E, 2);
 
         br[1] = new NIZK.Eq[](6);
-        br[1][0] = _eq(g, Xj, 0);
+        br[1][0] = _eq(g, kj.X, 0);
         br[1][1] = _eq(Yj, bj, 0);
-        br[1][2] = _eq(g, Xp, 1);
-        br[1][3] = _eq(Rp, bp, 1);
+        br[1][2] = _eq(g, prev.keys.X, 1);
+        br[1][3] = _eq(prev.keys.R, prev.b, 1);
         br[1][4] = _eq(g, eps.A, 2);
         br[1][5] = _eq(eps.B, BLS12381.sub(eps.E, g), 2);
 
         br[2] = new NIZK.Eq[](4);
-        br[2][0] = _eq(g, Xj, 0);
+        br[2][0] = _eq(g, kj.X, 0);
         br[2][1] = _eq(Yj, bj, 0);
-        br[2][2] = _eq(g, Xp, 1);
-        br[2][3] = _eq(getY(i, p), bp, 1);
+        br[2][2] = _eq(g, prev.keys.X, 1);
+        br[2][3] = _eq(Yp, prev.b, 1);
     }
 
     /// @dev π_lose: X_j* = x·G ∧ b_j* = x·Y_j*. Witness x.
-    function _loseBranches(uint256 i, uint256 jStar) private view returns (NIZK.Eq[][] memory br) {
+    function _loseBranches(uint256 jStar, Opening memory o) private view returns (NIZK.Eq[][] memory br) {
         br = new NIZK.Eq[][](1);
         br[0] = new NIZK.Eq[](2);
-        br[0][0] = _eq(BLS12381.generator(), X[i][jStar], 0);
-        br[0][1] = _eq(getY(i, jStar), b[i][jStar], 0);
+        br[0][0] = _eq(BLS12381.generator(), o.keys.X, 0);
+        br[0][1] = _eq(BLS12381.sub(o.keys.Q, S[jStar]), o.b, 0);
     }
 
     // ============ Internal ============
+
+    /**
+     * @dev Check an opening of bidder i at position p against keyHash[i][p] and the stored hash of
+     *      b_ip. Valid for p = ← of the round in progress, or p = j* after the rounds: lastRound[i]
+     *      is then the round before (or c), and b_ip is the latest cryptogram iff p = lastRound[i],
+     *      otherwise the one at the deciding position. Returns the hash of b_ip.
+     */
+    function _checkOpening(uint256 i, uint256 p, Opening calldata o) private view returns (bytes32 bHash) {
+        require(keccak256(abi.encode(o.keys, o.epsilonHash)) == keyHash[i][p], "Commitment mismatch");
+        bHash = keccak256(abi.encode(o.b));
+        require(bHash == (p == lastRound[i] ? lastCgHash[i] : decidingCgHash[i]), "Cryptogram mismatch");
+    }
 
     /**
      * @dev End the auction after a timeout. Blamed bidders lose their deposit; it is split equally
