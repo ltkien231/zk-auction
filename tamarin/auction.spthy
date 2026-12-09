@@ -1,0 +1,912 @@
+/*
+ * Sealed-bid reverse auction (min), Stage 2 only with virtual position j = 0.
+ *
+ * Obtained from the forward model tamarin/seal_auction.spthy by swapping bit0 and bit1
+ * everywhere (as in SBRAC: x·R is the 0-cryptogram, x·Y the 1-cryptogram, see instructions.MD,
+ * "Reverse Auction (min)"). d = p OR d(<-j) with d_0 = 0, T_j = AND of the submitted bits,
+ * deciding iff T_j = 0. Names that refer to a bit value were swapped with it (Commit0 <->
+ * Commit1, tally_one <-> tally_zero, ...); upper_* became lower_*, *max* became *min*.
+ * Symbolic model of the protocol (bulletin board + public verifier), not of the contract.
+ * See instructions.MD, section "Tamarin Model".
+ *
+ * Bounds: n = 4 bidders ('B1' … 'B4', fixed registration order), c = 3 bits ('1' … '3').
+ * (c = 4 as in T1–T2 made the tally lemmas time out once two bidders are dishonest.)
+ * B1, B2 are honest; B3, B4 are dishonest (all their messages come from the adversary).
+ *
+ *   - registration: keys X_j = pk(x_j), R_j = pk(r_j) for j = 0 … 4, b_0 = 0-cryptogram,
+ *     commitments com(p_j, alpha_j). Honest: rules Register, Commit0 / Commit1. Dishonest:
+ *     DRegister, DCommit0 / DCommit1, which check pi_key, pi_0, pi_bit by pattern matching.
+ *   - round j: the bidder posts b_j; the public verifier (rule Check) checks the statement of
+ *     pi_j (ideal proof) against its own data: the registered keys and commitment, and the
+ *     bidder's accepted cryptogram at <-j (verifier state, updated from T). Honest and dishonest submissions use the same Check rule.
+ *   - tally per position, T_j, price, winner reveal (Reveal, Claim).
+ *
+ * Bits are the nullary functions bit0 / bit1 ('one' is reserved by Tamarin).
+ *
+ * Two models in one file:
+ *   - default: the T3 model above (correctness with dishonest bidders, trace lemmas);
+ *   - -D=ACCOUNT: the T3 model plus deadlines, blame and pi_lose (T5), with the T3
+ *     correctness lemmas and the accountability lemmas;
+ *   - -D=PRIVACY (with --diff): the reduced privacy model at the end of the file (T4),
+ *     variants -D=ONE_HONEST and -D=NO_CANCEL. Tamarin does not support nested #ifdef/#else,
+ *     so the conditions are flat (#ifdef PRIVACY & not ONE_HONEST).
+ *
+ * Run one lemma at a time, with limits and the oracle (see instructions.MD, "Running Tamarin"):
+ *   perl -e 'alarm shift; exec @ARGV' 300 nice -n 10 \
+ *     tamarin-prover +RTS -N4 -M8G -RTS --derivcheck-timeout=1 \
+ *     --heuristic=o --oraclename=tamarin/oracle.py --prove=<lemma> tamarin/auction.spthy
+ * Privacy:
+ *     … --diff -D=PRIVACY [-D=ONE_HONEST [-D=NO_CANCEL]] --prove=Observational_equivalence …
+ */
+
+theory Auction
+begin
+
+// Smart ranking without loop breakers: much faster than the default on this model.
+heuristic: S
+
+// Multisets: the verifier's running tally is the multiset of accepted bits (see TallyAdd).
+builtins: multiset
+
+// ─── Equational theory ─────────────────────────────────────────────────────
+
+functions:
+  bit0/0, bit1/0, ok/0,
+  com/2,          // ε_ij = com(p_ij, alpha_ij): binding and hiding (no destructor)
+  pk/1,           // X_ij = pk(x_ij), R_ij = pk(r_ij)
+  cg/3,           // b_ij = cg(d_ij, x_ij, r_ij): opaque cryptogram
+  // or2 is private: only the bidders and the verifier apply it.
+  or2/2 [private], // d = or2(p, s)
+  e/1 [private],    // one tally element: the multiset 'z' + e(d_1j) + … + e(d_4j)
+  chk/2,          // winner reveal check
+  // Registration proofs. A proof term contains the bidder V (and position j): Fiat-Shamir
+  // context binding. No destructors, so witnesses stay hidden. The round proof pi_ij has no
+  // term: rule Check checks its statement directly (see there).
+  zkKey/3,        // pi_key + pi_0 at j = 0: zkKey(V, x0, r0)
+  zkCom/6         // pi_bit + pi_key at j >= 1: zkCom(V, j, p, alpha, x, r)
+
+equations:
+  // d = p OR s, as an equation so that no rule pattern-matches on a secret bit
+  // (needed later for diff-equivalence).
+  or2(bit0, y) = y,
+  or2(bit1, y) = bit1,
+
+  // Winner reveal: r opens a 0-cryptogram (x·R).
+  chk(cg(bit0, x, r), r) = ok
+
+// ─── Restrictions ──────────────────────────────────────────────────────────
+
+restriction OnlyOnce:
+  "All x #i #j. OnlyOnce(x) @ #i & OnlyOnce(x) @ #j ==> #i = #j"
+
+#ifdef not PRIVACY
+restriction Equality:
+  "All x y #i. Eq(x, y) @ #i ==> x = y"
+
+// The statement of pi_ij (instructions.MD, "π_ij"): in the race (s = 0) the submitted bit is
+// the committed bit; after losing (s = 1) it is 1. Stated as a restriction rather than as
+// Eq(d, or2(p, s)): or2 in a rule action gives the rule several variants, and every
+// precomputed source of a posted bit split into them.
+restriction RoundProof:
+  "All d p s #i. CheckRel(d, p, s) @ #i ==> (s = bit0 & d = p) | (s = bit1 & d = bit1)"
+
+// ─── Setup: bidder slots, positions, <-1 = 0 ───────────────────────────────
+
+// State facts carry a fresh id as first argument, so Tamarin treats them as injective
+// and merges duplicate nodes (without this, the search keeps many copies of each round).
+rule Setup:
+    [ Fr(~t1), Fr(~t2), Fr(~t3) ]
+  --[ OnlyOnce('setup') ]->
+    [ !Slot('B1'), !Slot('B2'), !Slot('B3'), !Slot('B4')
+    , !HSlot('B1'), !HSlot('B2'), !DSlot('B3'), !DSlot('B4')
+    , !Succ('0', '1'), !Succ('1', '2'), !Succ('2', '3')
+    , !T('0', bit0)
+    // Tally order = registration order B1 … B4; one accumulator per position.
+    , !NextBidder('B1', 'B2'), !NextBidder('B2', 'B3'), !NextBidder('B3', 'B4'), !NextBidder('B4', 'done')
+    , Acc(~t1, '1', 'B1', 'z'), Acc(~t2, '2', 'B1', 'z'), Acc(~t3, '3', 'B1', 'z')
+    ]
+
+// Board state, written only by registration and the verifier:
+//   !Reg(V, j, ε_j, X_j, R_j)   registered commitment and keys ('none' for j = 0)
+//   VState / VReady(~vs, V, …)   the verifier's per-bidder state: the accepted cryptogram at
+//                               <-j, i.e. b_i<-j (see VStatus*); b_0 from registration.
+// (Looking up b_i<-j from persistent !Cg(V, j, b) facts made precomputation very slow: each
+// lookup depends on an earlier check, which depends on an earlier lookup.)
+
+// ─── Phase 2: registration ─────────────────────────────────────────────────
+
+// Honest: keys for j = 0 and b_0 = 0-cryptogram; one pending commitment per bit.
+rule Register:
+    [ !Slot($V), !HSlot($V), Fr(~id), Fr(~vs), Fr(~x0), Fr(~r0) ]
+  --[ OnlyOnce($V), Honest($V), Secret($V, ~x0), SecretR($V, ~r0) ]->
+    [ Out(<'reg', $V, pk(~x0), pk(~r0), cg(bit0, ~x0, ~r0), zkKey($V, ~x0, ~r0)>)
+    , !Reg($V, '0', 'none', pk(~x0), pk(~r0))
+    , VState(~vs, $V, '0', cg(bit0, ~x0, ~r0), cg(bit0, ~x0, ~r0))
+    , !BidderPos(~id, $V, '0', bit0, 'none', ~x0, ~r0)
+    // Race state: last position, race status s = d_i(<-j), last submitted d.
+    , BidderState(~id, $V, '0', bit0, bit0)
+    , Pending(~id, $V, '1'), Pending(~id, $V, '2'), Pending(~id, $V, '3')
+    ]
+
+// Honest: commit bit p_j. One rule per bit value, so the bid is any 3-bit value and Tamarin
+// case-splits on a bit only where the proof needs it. (A restriction "p = bit1 | p = bit0"
+// on 16 bid bits made every proof split up front; persistent !Bit(..) facts made source
+// saturation hang.)
+rule Commit1:
+    [ Pending(~id, $V, $j), Fr(~a), Fr(~x), Fr(~r), !Slot($V) ]
+  --[ OnlyOnce(<'commit', $V, $j>), BidBit($V, $j, bit1), Secret($V, ~x), Secret($V, ~a), SecretR($V, ~r) ]->
+    [ !BidderPos(~id, $V, $j, bit1, ~a, ~x, ~r), !Reg($V, $j, com(bit1, ~a), pk(~x), pk(~r))
+    , Out(<'com', $V, $j, com(bit1, ~a), pk(~x), pk(~r), zkCom($V, $j, bit1, ~a, ~x, ~r)>) ]
+
+rule Commit0:
+    [ Pending(~id, $V, $j), Fr(~a), Fr(~x), Fr(~r), !Slot($V) ]
+  --[ OnlyOnce(<'commit', $V, $j>), BidBit($V, $j, bit0), Secret($V, ~x), Secret($V, ~a), SecretR($V, ~r) ]->
+    [ !BidderPos(~id, $V, $j, bit0, ~a, ~x, ~r), !Reg($V, $j, com(bit0, ~a), pk(~x), pk(~r))
+    , Out(<'com', $V, $j, com(bit0, ~a), pk(~x), pk(~r), zkCom($V, $j, bit0, ~a, ~x, ~r)>) ]
+
+// Dishonest: the adversary chooses keys and bits. The verifier checks pi_key and pi_0
+// (b_0 is a 0-cryptogram for the registered keys) and pi_bit (ε_j commits to a bit) by
+// pattern matching; the proof terms force the adversary to know the secrets it registers.
+rule DRegister:
+    [ !Slot($V), !DSlot($V), Fr(~vs), In(<'reg', $V, pk(x0), pk(r0), cg(bit0, x0, r0), zkKey($V, x0, r0)>) ]
+  --[ OnlyOnce($V), Dishonest($V), DKeys($V, x0, r0) ]->
+    [ !Reg($V, '0', 'none', pk(x0), pk(r0)), !Bad($V)
+    , VState(~vs, $V, '0', cg(bit0, x0, r0), cg(bit0, x0, r0))
+    , DPending($V, '1'), DPending($V, '2'), DPending($V, '3')
+    ]
+
+rule DCommit1:
+    [ DPending($V, $j), In(<'com', $V, $j, com(bit1, a), pk(x), pk(r), zkCom($V, $j, bit1, a, x, r)>), !Slot($V) ]
+  --[ OnlyOnce(<'commit', $V, $j>), BidBit($V, $j, bit1), DCom($V, $j, a, x, r) ]->
+    [ !Reg($V, $j, com(bit1, a), pk(x), pk(r)) ]
+
+rule DCommit0:
+    [ DPending($V, $j), In(<'com', $V, $j, com(bit0, a), pk(x), pk(r), zkCom($V, $j, bit0, a, x, r)>), !Slot($V) ]
+  --[ OnlyOnce(<'commit', $V, $j>), BidBit($V, $j, bit0), DCom($V, $j, a, x, r) ]->
+    [ !Reg($V, $j, com(bit0, a), pk(x), pk(r)) ]
+
+// The whole bid is committed before the bidder's first round is accepted: the contract's
+// addBidder registers every bit in one transaction, and round 1 opens only after
+// registration. Without this gate a dishonest bidder could commit its lower bits after T_1
+// was public (exists-trace lemma late_commit, verified before the gate was added).
+rule Committed:
+    // [no_precomp]: precomputing the 4 sources of each !Reg (64 combinations) made every run
+    // about 3 minutes slower.
+    [ !Reg($V, '1', c1, X1, R1)[no_precomp], !Reg($V, '2', c2, X2, R2)[no_precomp]
+    , !Reg($V, '3', c3, X3, R3)[no_precomp] ]
+  --[ OnlyOnce(<'committed', $V>), CommittedAt($V) ]->
+    [ !Committed($V) ]
+
+// ─── Phase 3: one round per position ───────────────────────────────────────
+
+// Honest race status after T_{j-1} (public, equal on both diff sides, so matching on it is
+// safe): if j-1 was deciding, s := d_{j-1}; otherwise s is unchanged. Result: s = d_i(<-j).
+rule StatusDeciding:
+    [ BidderState(~id, $V, $jp, s, dl), !T($jp, bit0) ] --> [ Ready(~id, $V, $jp, dl) ]
+
+rule StatusNotDeciding:
+    [ BidderState(~id, $V, $jp, s, dl), !T($jp, bit1) ] --> [ Ready(~id, $V, $jp, s) ]
+
+// Honest: d_ij = p_ij OR d_i(<-j); b_ij = cg(d_ij, x_ij, r_ij).
+// !Slot(V) is redundant (V registered from it) but tells Tamarin directly that V is one of
+// 'B1' … 'B4'; otherwise lemmas with a witness bidder V trace V back to registration.
+rule Round:
+    let d = or2(p, s)
+        b = cg(d, x, r)
+    in
+    [ Ready(~id, $V, $jp, s), !Succ($jp, $j), !BidderPos(~id, $V, $j, p, a, x, r), !Slot($V) ]
+  --[ OnlyOnce(<'round', $V, $j>), Submitted($V, $j, b) ]->
+    [ BidderState(~id, $V, $j, s, d), Sub($V, $j, b), Out(<'cg', $V, $j, b>) ]
+
+// Dishonest: any cryptogram from the adversary.
+rule DSubmit:
+    [ !Bad($V), In(<'cg', $V, $j, b>) ] --[ DSub($V, $j, b) ]-> [ Sub($V, $j, b) ]
+
+// ─── Public verifier (bulletin board) ──────────────────────────────────────
+
+// The verifier's copy of b_i<-j after T_{j-1}: if j-1 was deciding, it is V's cryptogram at
+// j-1, otherwise it is unchanged. VState(~vs, V, j, b_i<-j, b_ij).
+rule VStatusDeciding:
+    [ VState(~vs, $V, $jp, bl, b), !T($jp, bit0) ] --> [ VReady(~vs, $V, $jp, b) ]
+
+rule VStatusNotDeciding:
+    [ VState(~vs, $V, $jp, bl, b), !T($jp, bit1) ] --> [ VReady(~vs, $V, $jp, bl) ]
+
+// Verify pi_ij. The statement is built from the verifier's own data: <-j, the registered
+// commitment and keys (b_ij must use them), and V's accepted cryptogram at <-j. pi_ij is
+// modelled as an ideal (sound) proof: the verifier accepts iff the statement holds,
+// d = p OR d(<-j), i.e. one of the three branches of instructions.MD, "π_ij". (With a proof
+// term zkRound(st, x) and one verRound equation per branch, source saturation did not finish.)
+// One accepted message per bidder and position. Check(V, j-1, j, p, s, d): committed bit p,
+// race status s = d_V(<-j), submitted bit d.
+rule Check:
+    // [no_precomp]: these premises are not solved in precomputation. Otherwise the precomputed
+    // sources of every tally step split on them (status rule x committed bit), and lemmas that
+    // follow the tally chain time out.
+    [ Sub($V, $j, cg(d, x, r)), VReady(~vs, $V, $jp, cg(s, xp, rp))[no_precomp], !Succ($jp, $j)
+    , !Reg($V, $j, com(p, a), pk(x), pk(r))[no_precomp], !Committed($V)[no_precomp], !Slot($V) ]
+  --[ CheckRel(d, p, s)
+    , OnlyOnce(<'acc', $V, $j>), Check($V, $jp, $j, p, s, d), Accepted($V, $j, cg(d, x, r)) ]->
+    [ VState(~vs, $V, $j, cg(s, xp, rp), cg(d, x, r)), Post($V, $j, d) ]
+
+// AV-net tally: Σ_i b_ij = O iff every d_ij = 1, so T_j = AND of the accepted bits. The verifier
+// collects the bit d_ij of each accepted cryptogram (internal fact Post, never output) in a
+// multiset 'z' + e(d_1j) + … + e(d_4j), in registration order; T_j = 0 iff it contains e(bit0).
+// The wrapper e makes each bit exactly one element (a bare d could unify with a sub-multiset).
+// The multiset is never output, so only T_j becomes public. (In the forward model, a running OR with equations
+// add(bit0, y) = y, add(bit1, y) = bit1 made every tally step split into 4 cases, and the
+// tally lemmas timed out once two bidders were dishonest.)
+rule TallyAdd:
+    [ Acc(~t, $j, $V, acc), Post($V, $j, d), !NextBidder($V, $V2) ]
+  --[ Step(~t, $j, $V, acc, d) ]->
+    [ Acc(~t, $j, $V2, acc + e(d)) ]
+
+// One rule per result, so T_j is a bit by construction. Only the public result selects the
+// rule, so the model stays diff-safe.
+rule TallyDone1:
+    [ Acc(~t, $j, 'done', 'z' + e(bit1) + e(bit1) + e(bit1) + e(bit1)) ]
+  --[ OnlyOnce(<'T', $j>), Tallied($j, bit1), Done(~t, $j, bit1) ]->
+    [ !T($j, bit1), Out(<'T', $j, bit1>) ]
+
+rule TallyDone0:
+    [ Acc(~t, $j, 'done', e(bit0) + rest) ]
+  --[ OnlyOnce(<'T', $j>), Tallied($j, bit0), Done(~t, $j, bit0) ]->
+    [ !T($j, bit0), Out(<'T', $j, bit0>) ]
+
+rule Price:
+    [ !T('1', t1), !T('2', t2), !T('3', t3) ]
+  --[ OnlyOnce('price'), Price(t1, t2, t3) ]->
+    [ ]
+
+// After T_3, the verifier's b_i<- is b_ij*, V's cryptogram at the last deciding position j*.
+rule Final:
+    [ VReady(~vs, $V, '3', b) ] --> [ !Final($V, b) ]
+
+// ─── Phase 4: winner ───────────────────────────────────────────────────────
+
+// An honest bidder whose cryptogram at j* is a 0-cryptogram reveals r_j*. ~r marks r as a
+// fresh name, so Tamarin does not treat the output as an arbitrary message to decompose.
+rule Reveal:
+    [ !Final($V, cg(bit0, x, ~r)), !BidderPos(~id, $V, $js, p, a, x, ~r) ]
+  --[ OnlyOnce(<'reveal', $V>), Revealed($V, ~r) ]->
+    [ Out(<'claim', $V, ~r>) ]
+
+// Anyone may submit a claim; it is checked against V's own cryptogram at j*. Every valid
+// claim is recorded (the contract's "first valid claim wins" is not modelled).
+rule Claim:
+    [ !Final($V, b), In(<'claim', $V, r>) ]
+  --[ Eq(chk(b, r), ok), Winner($V) ]->
+    [ Out(<'winner', $V>) ]
+
+#endif
+#ifdef not PRIVACY & not ACCOUNT
+// ─── Lemmas (sanity) ───────────────────────────────────────────────────────
+
+// A full run with concrete bids 1, 4, 2, 6 (001, 100, 010, 110; B3, B4 dishonest but
+// following the protocol): price 001, and B1 wins. DKeys / DCom fix the dishonest bidders'
+// secrets to public constants, so Tamarin builds their messages directly instead of first
+// trying to reuse honest secrets.
+// A generic "some price exists" lemma makes Tamarin case-split on all bid bits.
+lemma executable:
+  exists-trace
+  "Ex #a1 #a2 #a3 #b1 #b2 #b3 #c1 #c2 #c3 #d1 #d2 #d3 #i #w.
+       BidBit('B1', '1', bit0) @ #a1 & BidBit('B1', '2', bit0) @ #a2 & BidBit('B1', '3', bit1) @ #a3
+     & BidBit('B2', '1', bit1) @ #b1 & BidBit('B2', '2', bit0) @ #b2 & BidBit('B2', '3', bit0) @ #b3
+     & DCom('B3', '1', 'a31', 'x31', 'r31') @ #c1 & BidBit('B3', '1', bit0) @ #c1
+     & DCom('B3', '2', 'a32', 'x32', 'r32') @ #c2 & BidBit('B3', '2', bit1) @ #c2
+     & DCom('B3', '3', 'a33', 'x33', 'r33') @ #c3 & BidBit('B3', '3', bit0) @ #c3
+     & DCom('B4', '1', 'a41', 'x41', 'r41') @ #d1 & BidBit('B4', '1', bit1) @ #d1
+     & DCom('B4', '2', 'a42', 'x42', 'r42') @ #d2 & BidBit('B4', '2', bit1) @ #d2
+     & DCom('B4', '3', 'a43', 'x43', 'r43') @ #d3 & BidBit('B4', '3', bit0) @ #d3
+     & (Ex #k3. DKeys('B3', 'x30', 'r30') @ #k3) & (Ex #k4. DKeys('B4', 'x40', 'r40') @ #k4)
+     // The dishonest bidders' cryptograms, as the protocol prescribes (B3: 0, 1, 1; B4: 1, 1, 1).
+     & (Ex #e1 #e2 #e3 #f1 #f2 #f3.
+          DSub('B3', '1', cg(bit0, 'x31', 'r31')) @ #e1 & DSub('B3', '2', cg(bit1, 'x32', 'r32')) @ #e2
+        & DSub('B3', '3', cg(bit1, 'x33', 'r33')) @ #e3 & DSub('B4', '1', cg(bit1, 'x41', 'r41')) @ #f1
+        & DSub('B4', '2', cg(bit1, 'x42', 'r42')) @ #f2 & DSub('B4', '3', cg(bit1, 'x43', 'r43')) @ #f3)
+     // The accepted checks, Check(V, j-1, j, p, s, d), as the protocol prescribes for T = 001.
+     & (Ex #g1 #g2 #g3 #h1 #h2 #h3 #m1 #m2 #m3 #n1 #n2 #n3.
+          Check('B1', '0', '1', bit0, bit0, bit0) @ #g1 & Check('B1', '1', '2', bit0, bit0, bit0) @ #g2
+        & Check('B1', '2', '3', bit1, bit0, bit1) @ #g3
+        & Check('B2', '0', '1', bit1, bit0, bit1) @ #h1 & Check('B2', '1', '2', bit0, bit1, bit1) @ #h2
+        & Check('B2', '2', '3', bit0, bit1, bit1) @ #h3
+        & Check('B3', '0', '1', bit0, bit0, bit0) @ #m1 & Check('B3', '1', '2', bit1, bit0, bit1) @ #m2
+        & Check('B3', '2', '3', bit0, bit1, bit1) @ #m3
+        & Check('B4', '0', '1', bit1, bit0, bit1) @ #n1 & Check('B4', '1', '2', bit1, bit1, bit1) @ #n2
+        & Check('B4', '2', '3', bit0, bit1, bit1) @ #n3)
+     & Price(bit0, bit0, bit1) @ #i & Winner('B1') @ #w"
+
+// The stages of a run, as smaller exists-trace lemmas. Each shows that the stage is
+// reachable, so the all-traces lemmas below are not true only because nothing happens.
+lemma exec_dishonest_accepted:
+  exists-trace
+  // All three commitments are pinned: Check requires !Committed(B3) (fairness gate), and
+  // without the pins the search for B3's other two commitments timed out at 600 s.
+  "Ex #i #k #c1 #c2 #c3 #e. DKeys('B3', 'x0', 'r0') @ #k
+     & DCom('B3', '1', 'a1', 'x1', 'r1') @ #c1 & BidBit('B3', '1', bit0) @ #c1
+     & DCom('B3', '2', 'a2', 'x2', 'r2') @ #c2 & BidBit('B3', '2', bit1) @ #c2
+     & DCom('B3', '3', 'a3', 'x3', 'r3') @ #c3 & BidBit('B3', '3', bit0) @ #c3
+     & DSub('B3', '1', cg(bit0, 'x1', 'r1')) @ #e
+     & Accepted('B3', '1', cg(bit0, 'x1', 'r1')) @ #i"
+
+#endif
+#ifdef not PRIVACY
+// ─── Lemmas (correctness with dishonest bidders) ───────────────────────────
+//
+// Check(V, jp, j, p, s, d): at position j (jp = j-1) the verifier accepted from bidder V a
+// cryptogram with bit d, where p is V's committed bit and s = d_V(<-j) its race status.
+// This covers honest and dishonest bidders alike: the round proof forces d = p OR s.
+// BidBit(V, j, p) records the committed bit (for B3, B4 read from their commitment).
+//
+// Every helper is an implication without a disjunction in its conclusion: Tamarin
+// case-splits on such disjunctions up front. "p_1 … p_k = T_1 … T_k" is written as a
+// pattern (the same variable in BidBit and Tallied).
+//
+// Outline:
+//   check_*              soundness of pi_ij: d = p in the race, d = 1 after losing
+//   round_bit            the bit used in round j is the committed bit
+//   status_*             status update after deciding / non-deciding positions
+//   tally_*              T_j = AND of the accepted bits
+//   in_race_* / race_*   V is in the race at j iff its bid prefix equals T_1 … T_{j-1}
+//   alive_*              someone is in the race at every round
+//   lower_* / price_attained   the price is the min bid (sound_price)
+//   winner_*             a valid claimant holds the min bid
+
+// In the race, the accepted bit is the committed bit ...
+lemma check_in_race [reuse]:
+  "All V jp j p d #i. Check(V, jp, j, p, bit0, d) @ #i ==> d = p"
+
+// ... after losing, only a 1-cryptogram is accepted.
+lemma check_out [reuse]:
+  "All V jp j p d #i. Check(V, jp, j, p, bit1, d) @ #i ==> d = bit1"
+
+lemma round_bit [reuse]:
+  "All V j q jp p s d #b #i. BidBit(V, j, q) @ #b & Check(V, jp, j, p, s, d) @ #i ==> p = q"
+
+// The bit used in a round was committed before.
+lemma round_bidbit [reuse]:
+  "All V jp j p s d #i. Check(V, jp, j, p, s, d) @ #i ==> Ex #b. BidBit(V, j, p) @ #b & #b < #i"
+
+// Everyone is in the race at j = 1 (virtual d_i0 = 0, T_0 = 0).
+lemma status_first [reuse]:
+  "All V p s d #i. Check(V, '0', '1', p, s, d) @ #i ==> s = bit0"
+
+// After a deciding position the status becomes the bit submitted there ...
+lemma status_deciding [reuse]:
+  "All V jp j j2 p s d p2 s2 d2 #i #i2 #k.
+     Check(V, jp, j, p, s, d) @ #i & Check(V, j, j2, p2, s2, d2) @ #i2
+     & Tallied(j, bit0) @ #k ==> s2 = d"
+
+// ... otherwise it is unchanged.
+lemma status_not_deciding [reuse]:
+  "All V jp j j2 p s d p2 s2 d2 #i #i2 #k.
+     Check(V, jp, j, p, s, d) @ #i & Check(V, j, j2, p2, s2, d2) @ #i2
+     & Tallied(j, bit1) @ #k ==> s2 = s"
+
+// T_j = 0 if some bidder submitted a 0-cryptogram at j.
+lemma tally_zero [reuse]:
+  "All V jp j p s t #i #k. Check(V, jp, j, p, s, bit0) @ #i & Tallied(j, t) @ #k ==> t = bit0"
+
+// T_j = 1 forces every accepted bit at j to be 1.
+lemma tally_one [reuse]:
+  "All V jp j p s d #i #k. Check(V, jp, j, p, s, d) @ #i & Tallied(j, bit1) @ #k ==> d = bit1"
+
+// T_j = 0 has a witness bidder whose accepted bit is 0.
+lemma tally_witness [reuse]:
+  "All j #k. Tallied(j, bit0) @ #k ==> Ex V jp p s #i. Check(V, jp, j, p, s, bit0) @ #i"
+
+// Tally helpers for tally_all, one Step(tid, j, V, acc, d) at a time.
+
+// Each step adds the accepted bit of bidder V at j.
+lemma step_post [reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness]:
+  "All tid j V acc d #a. Step(tid, j, V, acc, d) @ #a ==>
+     Ex jp p s #i. Check(V, jp, j, p, s, d) @ #i & #i < #a"
+
+// The tally of j contains one step per bidder.
+lemma step_all [reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post]:
+  "All tid j t #k. Done(tid, j, t) @ #k ==>
+       (Ex acc d #a. Step(tid, j, 'B1', acc, d) @ #a & #a < #k)
+     & (Ex acc d #a. Step(tid, j, 'B2', acc, d) @ #a & #a < #k)
+     & (Ex acc d #a. Step(tid, j, 'B3', acc, d) @ #a & #a < #k)
+     & (Ex acc d #a. Step(tid, j, 'B4', acc, d) @ #a & #a < #k)"
+
+// T_j is computed only after every bidder's cryptogram at j was accepted.
+lemma tally_all [reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness]:
+  "All j t #k. Tallied(j, t) @ #k ==>
+       (Ex jp p s d #i. Check('B1', jp, j, p, s, d) @ #i & #i < #k)
+     & (Ex jp p s d #i. Check('B2', jp, j, p, s, d) @ #i & #i < #k)
+     & (Ex jp p s d #i. Check('B3', jp, j, p, s, d) @ #i & #i < #k)
+     & (Ex jp p s d #i. Check('B4', jp, j, p, s, d) @ #i & #i < #k)"
+
+// A bidder that committed any bit has an accepted round j before T_j.
+lemma round_exists [reuse]:
+  "All V j j0 t q #k #b. Tallied(j, t) @ #k & BidBit(V, j0, q) @ #b ==>
+     Ex jp p s d #i. Check(V, jp, j, p, s, d) @ #i & #i < #k"
+
+// Round j > 1 happens after T_{j-1} and after the bidder's own round j-1.
+lemma round_history [reuse, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V jp j p s d #i. Check(V, jp, j, p, s, d) @ #i & not (jp = '0') ==>
+     (Ex t #k. Tallied(jp, t) @ #k & #k < #i)
+   & (Ex jq p0 s0 d0 #h. Check(V, jq, jp, p0, s0, d0) @ #h & #h < #i)"
+
+// T_2 is computed before T_3.
+lemma tallied_prev_3 [reuse]:
+  "All t #k. Tallied('3', t) @ #k ==> Ex t2 #k2. Tallied('2', t2) @ #k2 & #k2 < #k"
+
+// Round j > 1 implies a committed bit at j-1.
+lemma round_prev_bid [reuse]:
+  "All V jp j p s d #i. Check(V, jp, j, p, s, d) @ #i & not (jp = '0') ==>
+     Ex q #b. BidBit(V, jp, q) @ #b & #b < #i"
+
+// A round-3 bidder committed bits 1 and 2.
+lemma round3_bids [reuse, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=tallied_prev_3, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V p s d #i. Check(V, '2', '3', p, s, d) @ #i ==>
+     Ex q1 q2 #b1 #b2. BidBit(V, '1', q1) @ #b1 & BidBit(V, '2', q2) @ #b2"
+
+// In the race at j  ==>  bid prefix = T prefix.
+lemma in_race_2 [reuse]:
+  "All V p d t1 q1 #i #k1 #b1.
+     Check(V, '1', '2', p, bit0, d) @ #i & Tallied('1', t1) @ #k1 & BidBit(V, '1', q1) @ #b1
+     ==> q1 = t1"
+
+lemma in_race_3 [reuse, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=tally_zero, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V p d t1 t2 q1 q2 #i #k1 #k2 #b1 #b2.
+     Check(V, '2', '3', p, bit0, d) @ #i & Tallied('1', t1) @ #k1 & Tallied('2', t2) @ #k2
+     & BidBit(V, '1', q1) @ #b1 & BidBit(V, '2', q2) @ #b2
+     ==> q1 = t1 & q2 = t2"
+
+// Bid prefix = T prefix  ==>  in the race at j.
+lemma race_2 [reuse]:
+  "All V p s d t1 #i #k1 #b1.
+     Check(V, '1', '2', p, s, d) @ #i & Tallied('1', t1) @ #k1 & BidBit(V, '1', t1) @ #b1
+     ==> s = bit0"
+
+lemma race_3 [reuse, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V p s d t1 t2 #i #k1 #k2 #b1 #b2.
+     Check(V, '2', '3', p, s, d) @ #i & Tallied('1', t1) @ #k1 & Tallied('2', t2) @ #k2
+     & BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2
+     ==> s = bit0"
+
+// Someone is in the race at every round.
+lemma alive_2 [reuse]:
+  "All t #k. Tallied('2', t) @ #k ==> Ex V p d #i. Check(V, '1', '2', p, bit0, d) @ #i"
+
+// Round 3, split on T_2: if it is 0, the bidder that submitted the 0 stays in the race;
+// if it is 1, the bidder in the race at 2 stays in.
+lemma alive_3_zero [reuse, hide_lemma=round_bit, hide_lemma=status_first, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_all, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=step_post, hide_lemma=step_all]:
+  "All t #k2 #k. Tallied('2', bit0) @ #k2 & Tallied('3', t) @ #k ==>
+     Ex V p d #i. Check(V, '2', '3', p, bit0, d) @ #i"
+
+lemma alive_3_one [reuse, hide_lemma=round_bit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_3_zero, hide_lemma=step_post, hide_lemma=step_all]:
+  "All t #k2 #k. Tallied('2', bit1) @ #k2 & Tallied('3', t) @ #k ==>
+     Ex V p d #i. Check(V, '2', '3', p, bit0, d) @ #i"
+
+lemma alive_3 [reuse, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=step_post, hide_lemma=step_all]:
+  "All t #k. Tallied('3', t) @ #k ==> Ex V p d #i. Check(V, '2', '3', p, bit0, d) @ #i"
+
+// T_3 = 0 has a bidder in the race at 3 that submitted 0.
+lemma winner_zero [reuse, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=step_post, hide_lemma=step_all]:
+  "All #k. Tallied('3', bit0) @ #k ==> Ex V p #i. Check(V, '2', '3', p, bit0, bit0) @ #i"
+
+// sound_price, part 1: no committed bid (honest or dishonest) is below the price. For each
+// k: a bid that agrees with T on bits 1 … k-1 and has bit k = 0 forces T_k = 0.
+lemma lower_1 [hide_lemma=round_bidbit, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=step_post, hide_lemma=step_all]:
+  "All t1 t2 t3 V #i #b1.
+     Price(t1, t2, t3) @ #i & BidBit(V, '1', bit0) @ #b1 ==> t1 = bit0"
+
+lemma lower_2 [hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=step_post, hide_lemma=step_all]:
+  "All t1 t2 t3 V #i #b1 #b2.
+     Price(t1, t2, t3) @ #i & BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', bit0) @ #b2
+     ==> t2 = bit0"
+
+lemma lower_3 [hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=step_post, hide_lemma=step_all]:
+  "All t1 t2 t3 V #i #b1 #b2 #b3.
+     Price(t1, t2, t3) @ #i
+     & BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2 & BidBit(V, '3', bit0) @ #b3
+     ==> t3 = bit0"
+
+// sound_price, part 2: the price is some committed bid.
+lemma price_attained [hide_lemma=round_bit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=in_race_2, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=step_post, hide_lemma=step_all]:
+  "All t1 t2 t3 #i. Price(t1, t2, t3) @ #i ==>
+     Ex V #b1 #b2 #b3. BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2 & BidBit(V, '3', t3) @ #b3"
+
+// Completeness: every honest submission is accepted into the tally of its position.
+lemma honest_accepted [hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=price_attained, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V j b t #i #k #h. Submitted(V, j, b) @ #i & Tallied(j, t) @ #k & Honest(V) @ #h ==>
+     Ex #a. Accepted(V, j, b) @ #a & #a < #k"
+
+// ─── Lemmas (winner) ───────────────────────────────────────────────────────
+
+// A valid claimant is in the race at the last position ...
+lemma winner_race [reuse, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=price_attained, hide_lemma=honest_accepted, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V #w. Winner(V) @ #w ==> Ex p d #i. Check(V, '2', '3', p, bit0, d) @ #i"
+
+// ... and submitted 0 there if position 3 is deciding.
+lemma winner_deciding [reuse, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=price_attained, hide_lemma=honest_accepted, hide_lemma=winner_race, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V #w #k. Winner(V) @ #w & Tallied('3', bit0) @ #k ==>
+     Ex p #i. Check(V, '2', '3', p, bit0, bit0) @ #i"
+
+// winner_is_min: a valid claimant's committed bid equals the price (also for each claimant in
+// a tie; a higher bidder replaying another bidder's r cannot claim).
+lemma winner_is_min [hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_witness, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=price_attained, hide_lemma=honest_accepted, hide_lemma=step_post, hide_lemma=step_all]:
+  "All V t1 t2 t3 q1 q2 q3 #w #i #b1 #b2 #b3.
+     Winner(V) @ #w & Price(t1, t2, t3) @ #i
+     & BidBit(V, '1', q1) @ #b1 & BidBit(V, '2', q2) @ #b2 & BidBit(V, '3', q3) @ #b3
+     ==> q1 = t1 & q2 = t2 & q3 = t3"
+// ─── Lemmas (fairness) ─────────────────────────────────────────────────────
+
+// A bidder's rounds are accepted only after its whole bid is committed ...
+lemma committed_check [reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=price_attained, hide_lemma=honest_accepted, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=winner_is_min]:
+  "All V jp j p s d #i. Check(V, jp, j, p, s, d) @ #i ==> Ex #c. CommittedAt(V) @ #c & #c < #i"
+
+// ... and CommittedAt(V) comes after every bit of V's bid.
+lemma committed_bits [reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=price_attained, hide_lemma=honest_accepted, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=winner_is_min, hide_lemma=committed_check]:
+  "All V j q #c #b. CommittedAt(V) @ #c & BidBit(V, j, q) @ #b ==> #b < #c"
+
+// bids_fixed: every bit of every bid (honest or dishonest) is committed before the first
+// result T_1 is public, so no bidder can adapt its bid to the outcome.
+lemma bids_fixed [hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=lower_1, hide_lemma=lower_2, hide_lemma=lower_3, hide_lemma=price_attained, hide_lemma=honest_accepted, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=winner_is_min]:
+  "All V j q t #b #k. BidBit(V, j, q) @ #b & Tallied('1', t) @ #k ==> #b < #k"
+// ─── Lemmas (secrecy and agreement, manual templates) ──────────────────────
+
+// Secrecy: the adversary never learns an honest bidder's AV-net key x_j or commitment
+// randomness alpha_j. (The bid bits themselves are public constants bit1 / bit0, so their
+// privacy is an equivalence property, see the PRIVACY model.)
+lemma honest_secret_keys [hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=committed_check, hide_lemma=committed_bits]:
+  "All V x #i #k. Secret(V, x) @ #i & K(x) @ #k ==> F"
+
+// The second key r_j becomes known only after its owner revealed it as the winner.
+lemma honest_secret_r [hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=committed_check, hide_lemma=committed_bits]:
+  "All V r #i #k. SecretR(V, r) @ #i & K(r) @ #k ==> Ex #o. Revealed(V, r) @ #o & #o < #k"
+
+// Not proved: non-injective agreement for the winner claim (Winner(V) for an honest V only after
+// V revealed it). A lemma winner_authentic timed out at 600 s, and so did helpers that split it
+// (every proof step involving rule Claim was very slow: adversary input, the Equality
+// restriction on chk, and the verifier state chain behind !Final). Argument: a valid Claim
+// needs r with chk(b, r) = ok, where b is V's own cryptogram at j*, so the adversary knows the
+// honest r, which by honest_secret_r happens only after V revealed it.
+
+#endif
+
+// ═══ Accountability (T5), selected with -D=ACCOUNT ══════════════════════════
+//
+// The T3 model plus deadlines, blame and the proposed reveal extension pi_lose. The T3
+// correctness lemmas above are part of this variant and are proved again for it.
+// Not modelled: deposits and slashing (how the contract acts on Blame), real time.
+#ifdef ACCOUNT & not PRIVACY
+// ─── Round deadline ────────────────────────────────────────────────────────
+
+// The deadline of round j may pass once the round is open (T_{j-1} public).
+rule Deadline:
+    [ !T($jp, t), !Succ($jp, $j) ]
+  --[ OnlyOnce(<'deadline', $j>), Deadline($j) ]->
+    [ !Closed($j) ]
+
+// After the deadline, anyone may call the timeout: round j is stuck and V is blamed. The
+// contract blames exactly the bidders without a recorded submission (restriction RoundBlame).
+rule RoundTimeout:
+    [ !Closed($j), !Slot($V) ]
+  --[ Stuck($j), Blame($V, $j), RoundBlame($V, $j) ]->
+    [ ]
+
+// The contract rejects submissions after the deadline ...
+restriction LateRound:
+  "All V j b #d #a. Deadline(j) @ #d & Accepted(V, j, b) @ #a ==> #a < #d"
+
+// ... and blames only bidders without an accepted submission for j.
+restriction RoundBlame:
+  "All V j #b. RoundBlame(V, j) @ #b ==> not (Ex x #a. Accepted(V, j, x) @ #a)"
+
+// Assumption: honest bidders are responsive. Once round j is open, an honest bidder's
+// submission is on the board before the deadline. (That the honest submission passes the
+// check is honest_accepted.)
+restriction honest_responsive:
+  "All V j #d #h. Deadline(j) @ #d & Honest(V) @ #h ==> Ex b #a. Accepted(V, j, b) @ #a & #a < #d"
+
+// ─── Reveal phase with pi_lose ─────────────────────────────────────────────
+
+// Proposed extension: after T_3, each bidder either reveals r_j* (rules Reveal / Claim) or
+// proves with pi_lose that b_j* is a 1-cryptogram (a Chaum-Pedersen proof that
+// b_j* = x_j*·Y_j*, witness x_j*). It reveals only "lost", which is public once the winner is
+// known. Like pi_ij, pi_lose is an ideal proof: the verifier accepts <'lose', V> iff V's own
+// b_j* is a 1-cryptogram. (With a proof term zkLose(V, x), Tamarin searched for how the
+// adversary could know x, and the helper lemmas timed out.) Honest losers send it.
+rule HonestLose:
+    [ !Final($V, cg(bit1, x, ~r)), !BidderPos(~id, $V, $js, p, a, x, ~r) ]
+  --[ OnlyOnce(<'lose', $V>) ]->
+    [ Out(<'lose', $V>) ]
+
+rule LoseCheck:
+    [ !Final($V, cg(bit1, x, r)), In(<'lose', $V>) ]
+  --[ Lost($V) ]->
+    [ ]
+
+rule RevealDeadline:
+    [ !T('3', t) ]
+  --[ OnlyOnce('reveal_deadline'), RevealDeadline() ]->
+    [ !RevealClosed() ]
+
+// After the reveal deadline with no winner, V is blamed if it neither revealed nor proved
+// that it lost (restriction RevealBlame).
+rule RevealTimeout:
+    [ !RevealClosed(), !Slot($V) ]
+  --[ RevealStuck(), Blame($V, 'reveal'), RevealBlame($V) ]->
+    [ ]
+
+restriction LateReveal:
+  "All V #d #w. RevealDeadline() @ #d & Winner(V) @ #w ==> #w < #d"
+
+restriction LateLose:
+  "All V #d #l. RevealDeadline() @ #d & Lost(V) @ #l ==> #l < #d"
+
+restriction RevealStuckNoWinner:
+  "All #s. RevealStuck() @ #s ==> not (Ex V #w. Winner(V) @ #w)"
+
+restriction RevealBlame:
+  "All V #b. RevealBlame(V) @ #b ==> not (Ex #w. Winner(V) @ #w) & not (Ex #l. Lost(V) @ #l)"
+
+// Assumption: an honest bidder reveals or proves that it lost before the reveal deadline.
+restriction honest_responsive_reveal:
+  "All V #d #h. RevealDeadline() @ #d & Honest(V) @ #h ==>
+     (Ex #w. Winner(V) @ #w & #w < #d) | (Ex #l. Lost(V) @ #l & #l < #d)"
+
+// ─── Lemmas (accountability) ───────────────────────────────────────────────
+
+// A round stall is possible: the honest bidders are accepted, B3 never submits for round 1
+// and is blamed.
+lemma exec_round_stall [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  exists-trace
+  "Ex #s #a1 #a2 b1 b2. Stuck('1') @ #s & Blame('B3', '1') @ #s
+     & Accepted('B1', '1', b1) @ #a1 & Accepted('B2', '1', b2) @ #a2"
+
+// A reveal stall is possible, and pi_lose is usable. Bids 2, 4, 1, 6 (010, 100, 001, 110;
+// B3, B4 dishonest but following the protocol in the rounds): price 001, B3 holds the min but
+// never reveals; the three losers prove that they lost; B3 is blamed. As in executable (T3
+// model), the dishonest choices and every accepted check are fixed, or the search does not
+// finish.
+lemma exec_reveal_stall [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  exists-trace
+  "Ex #s #l1 #l2 #l4 #k3 #k4 #c1 #c2 #c3 #d1 #d2 #d3.
+       RevealStuck() @ #s & RevealBlame('B3') @ #s
+     & Lost('B1') @ #l1 & Lost('B2') @ #l2 & Lost('B4') @ #l4
+     & DKeys('B3', 'x30', 'r30') @ #k3 & DKeys('B4', 'x40', 'r40') @ #k4
+     & DCom('B3', '1', 'a31', 'x31', 'r31') @ #c1 & BidBit('B3', '1', bit0) @ #c1
+     & DCom('B3', '2', 'a32', 'x32', 'r32') @ #c2 & BidBit('B3', '2', bit0) @ #c2
+     & DCom('B3', '3', 'a33', 'x33', 'r33') @ #c3 & BidBit('B3', '3', bit1) @ #c3
+     & DCom('B4', '1', 'a41', 'x41', 'r41') @ #d1 & BidBit('B4', '1', bit1) @ #d1
+     & DCom('B4', '2', 'a42', 'x42', 'r42') @ #d2 & BidBit('B4', '2', bit1) @ #d2
+     & DCom('B4', '3', 'a43', 'x43', 'r43') @ #d3 & BidBit('B4', '3', bit0) @ #d3
+     & (Ex #e1 #e2 #e3 #f1 #f2 #f3.
+          DSub('B3', '1', cg(bit0, 'x31', 'r31')) @ #e1 & DSub('B3', '2', cg(bit0, 'x32', 'r32')) @ #e2
+        & DSub('B3', '3', cg(bit1, 'x33', 'r33')) @ #e3 & DSub('B4', '1', cg(bit1, 'x41', 'r41')) @ #f1
+        & DSub('B4', '2', cg(bit1, 'x42', 'r42')) @ #f2 & DSub('B4', '3', cg(bit1, 'x43', 'r43')) @ #f3)
+     & (Ex #g1 #g2 #g3 #h1 #h2 #h3 #m1 #m2 #m3 #n1 #n2 #n3.
+          Check('B1', '0', '1', bit0, bit0, bit0) @ #g1 & Check('B1', '1', '2', bit1, bit0, bit1) @ #g2
+        & Check('B1', '2', '3', bit0, bit1, bit1) @ #g3
+        & Check('B2', '0', '1', bit1, bit0, bit1) @ #h1 & Check('B2', '1', '2', bit0, bit1, bit1) @ #h2
+        & Check('B2', '2', '3', bit0, bit1, bit1) @ #h3
+        & Check('B3', '0', '1', bit0, bit0, bit0) @ #m1 & Check('B3', '1', '2', bit0, bit0, bit0) @ #m2
+        & Check('B3', '2', '3', bit1, bit0, bit1) @ #m3
+        & Check('B4', '0', '1', bit1, bit0, bit1) @ #n1 & Check('B4', '1', '2', bit1, bit1, bit1) @ #n2
+        & Check('B4', '2', '3', bit0, bit1, bit1) @ #n3)"
+
+// Nobody honest is blamed, in a round or in the reveal phase.
+lemma honest_never_blamed [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  "All V j #b #h. Blame(V, j) @ #b & Honest(V) @ #h ==> F"
+
+// A round stall is attributable: the timeout blames a bidder that is not honest and has no
+// accepted submission for the round.
+lemma round_stall_attributable [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  "All j #s. Stuck(j) @ #s ==>
+     Ex V. Blame(V, j) @ #s & not (Ex #h. Honest(V) @ #h) & not (Ex b #a. Accepted(V, j, b) @ #a)"
+
+// A stuck round is a real stall: its T_j is never published (the tally needs every bidder).
+lemma stuck_is_real [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  "All j t #s #k. Stuck(j) @ #s & Tallied(j, t) @ #k ==> F"
+
+// Helpers: Lost(V) means V's cryptogram at j* is a 1-cryptogram, i.e. at position 3 either
+// T_3 = 0 and V submitted 1, or T_3 = 1 and V was out of the race.
+lemma lost_tallied [hide_lemma=committed_check, hide_lemma=committed_bits, reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  "All V #l. Lost(V) @ #l ==> Ex t #k. Tallied('3', t) @ #k & #k < #l"
+
+lemma lost_final0 [hide_lemma=committed_check, hide_lemma=committed_bits, reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=lost_tallied]:
+  "All V #l #k. Lost(V) @ #l & Tallied('3', bit0) @ #k ==> Ex p s #i. Check(V, '2', '3', p, s, bit1) @ #i"
+
+lemma lost_final1 [hide_lemma=committed_check, hide_lemma=committed_bits, reuse, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=lost_tallied, hide_lemma=lost_final0]:
+  "All V #l #k. Lost(V) @ #l & Tallied('3', bit1) @ #k ==> Ex p d #i. Check(V, '2', '3', p, bit1, d) @ #i"
+
+// pi_lose is sound: a bidder that can claim the win cannot prove that it lost.
+lemma lose_sound [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero]:
+  "All V #l #w. Lost(V) @ #l & Winner(V) @ #w ==> F"
+
+// Not every bidder can prove that it lost: someone holds a 0-cryptogram at j*. So if nobody
+// reveals, some bidder did neither and can be blamed (reveal_stall_attributable).
+lemma not_all_lost [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  "All #l1 #l2 #l3 #l4. Lost('B1') @ #l1 & Lost('B2') @ #l2 & Lost('B3') @ #l3 & Lost('B4') @ #l4 ==> F"
+
+// A reveal stall blames a bidder that is not honest.
+lemma reveal_stall_attributable [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=lost_tallied, hide_lemma=lost_final0, hide_lemma=lost_final1]:
+  "All #s. RevealStuck() @ #s ==> Ex V. Blame(V, 'reveal') @ #s & not (Ex #h. Honest(V) @ #h)"
+// ─── Lemmas (reveal phase: the hidden winner) ──────────────────────────────
+
+// Helper: the same statement as price_attained (T3), stated again as [reuse] here so that only
+// the lemmas below see it.
+lemma min_holder_exists [reuse, hide_lemma=round_bit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=in_race_2, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=lost_tallied, hide_lemma=lost_final0, hide_lemma=lost_final1]:
+  "All t1 t2 t3 #i. Price(t1, t2, t3) @ #i ==>
+     Ex V #b1 #b2 #b3. BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2 & BidBit(V, '3', t3) @ #b3"
+
+// Helper: a bidder whose bid equals the price holds a 0-cryptogram at j*, so it cannot prove
+// that it lost.
+lemma min_not_lost [reuse, hide_lemma=check_out, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=min_holder_exists]:
+  "All V t1 t2 t3 #p #l #b1 #b2 #b3. Price(t1, t2, t3) @ #p & Lost(V) @ #l
+     & BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2 & BidBit(V, '3', t3) @ #b3 ==> F"
+
+// An honest bidder holding the minimum bid wins before the reveal deadline: pi_lose cannot be
+// used to make it lose (the converse of lose_sound). In a tie, every honest lowest bidder wins.
+lemma honest_min_wins [hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=lost_tallied, hide_lemma=lost_final0, hide_lemma=lost_final1, hide_lemma=min_holder_exists]:
+  "All V t1 t2 t3 #d #h #p #b1 #b2 #b3. RevealDeadline() @ #d & Honest(V) @ #h & Price(t1, t2, t3) @ #p
+     & BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2 & BidBit(V, '3', t3) @ #b3
+     ==> Ex #w. Winner(V) @ #w & #w < #d"
+
+// A stalled reveal always has a dishonest bidder holding the minimum bid that neither revealed
+// nor proved that it lost. So blaming every non-responding bidder (E3, timeoutReveal) always
+// reaches a hidden winner, not only a lazy loser (reveal_stall_attributable alone allows that).
+lemma reveal_stall_min_holder [hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding, hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=lost_tallied, hide_lemma=lost_final0, hide_lemma=lost_final1]:
+  "All t1 t2 t3 #s #p. RevealStuck() @ #s & Price(t1, t2, t3) @ #p ==>
+     Ex V #b1 #b2 #b3. BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2 & BidBit(V, '3', t3) @ #b3
+     & not (Ex #w. Winner(V) @ #w) & not (Ex #l. Lost(V) @ #l) & not (Ex #h. Honest(V) @ #h)"
+#endif
+
+// ═══ Privacy model (T4), selected with -D=PRIVACY ═══════════════════════════
+//
+// Observational equivalence (tamarin-prover --diff -D=PRIVACY). B1 (H1) is honest and bids
+// diff(101, 010): on the left it leaves the race at j = 1, on the right at j = 2. The goal
+// says the colluders cannot tell the two apart. Variants:
+//   default      B2 (H2) is honest and bids 001; B3, B4 collude. Expected: equivalence holds.
+//   ONE_HONEST   B2, B3, B4 all collude (n - 1); B2 commits 001 (restriction D3Bid).
+//                Expected: attack, via the AV-net cancellation oracle.
+//
+// What the colluders see: the honest registration, commitments and cryptograms (opaque terms
+// with diff bits inside) and the public results T_j. The model reuses the T3 results instead
+// of repeating the verifier machinery, which made the equivalence proof explode (each rule must
+// be mirrored on both sides):
+//   - A colluder is modelled by its committed bits, chosen freely (rules DCommit1 / DCommit0),
+//     and the bits d = p OR d(<-j) that the verifier accepts. T3 proved that the verifier
+//     accepts exactly these bits from any bidder (check_in_race, check_out) and every honest
+//     submission (honest_accepted). Not submitting is covered: the rule need not fire.
+//   - A colluder knows its own keys, so they are not modelled as terms.
+//   - The winner reveal is left out: the winner is H2 or a colluder (H1 loses on both sides),
+//     so the reveal is the same on both sides; chk is public, so the adversary can apply it.
+
+#ifdef PRIVACY & ONE_HONEST
+rule Setup:
+    [ ]
+  --[ OnlyOnce('setup') ]->
+    [ !Slot('B1'), !Slot('B2'), !Slot('B3'), !Slot('B4')
+    , !HSlot('B1'), !DSlot('B2'), !DSlot('B3'), !DSlot('B4')
+    // !HBid(V, j, p_j, d_j): bid 101 submits d = 111, bid 010 submits d = 011 (see HRound).
+    , !HBid('B1', '1', diff(bit1, bit0), diff(bit1, bit0)), !HBid('B1', '2', diff(bit0, bit1), bit1)
+    , !HBid('B1', '3', diff(bit1, bit0), bit1)
+    , !Succ('0', '1'), !Succ('1', '2'), !Succ('2', '3')
+    , !T('0', bit0)
+    ]
+
+// The colluder D3 (B2) holds a bid of at most 001: it submits 0 at positions 1 and 2. So H1
+// loses on both sides, T_1 = T_2 = 0, and the price is the same. Without this, the colluders
+// could bid high, let H1 win, and read H1's bid from the price.
+restriction D3Bid:
+  "not (Ex #i. DOne('B2', '1') @ #i) & not (Ex #i. DOne('B2', '2') @ #i)"
+
+// AV-net cancellation: Sum_k x_kj·Y_kj = O, so whoever knows x_kj of every bidder except V can
+// compute V's 1-cryptogram x_Vj·Y_Vj = -Sum_{k != V} x_kj·Y_kj and compare it with V's posted
+// b_Vj. Here all other bidders collude, so the adversary knows their keys.
+// Control: with -D=NO_CANCEL this rule is left out, and the equivalence must hold; otherwise
+// the abstraction itself would leak.
+#endif
+#ifdef PRIVACY & ONE_HONEST & not NO_CANCEL
+rule AVnetCancel_B1:
+    [ !BidderPos(~id, 'B1', $j, p, a, x, r) ] --> [ Out(cg(bit1, x, r)) ]
+#endif
+
+#ifdef PRIVACY & not ONE_HONEST
+rule Setup:
+    [ ]
+  --[ OnlyOnce('setup') ]->
+    [ !Slot('B1'), !Slot('B2'), !Slot('B3'), !Slot('B4')
+    , !HSlot('B1'), !HSlot('B2'), !DSlot('B3'), !DSlot('B4')
+    // !HBid(V, j, p_j, d_j): bid 101 submits d = 111, bid 010 submits d = 011 (see HRound).
+    , !HBid('B1', '1', diff(bit1, bit0), diff(bit1, bit0)), !HBid('B1', '2', diff(bit0, bit1), bit1)
+    , !HBid('B1', '3', diff(bit1, bit0), bit1)
+    , !HBid('B2', '1', diff(bit0, bit1), diff(bit0, bit1)), !HBid('B2', '2', diff(bit1, bit0), bit1)
+    , !HBid('B2', '3', diff(bit0, bit1), bit1)
+    , !Succ('0', '1'), !Succ('1', '2'), !Succ('2', '3')
+    , !T('0', bit0)
+    ]
+
+// A colluder (B3) holds the lowest bid, at most 001: it submits 0 at positions 1 and 2. Both
+// honest bids are higher, T_1 = T_2 = 0, and the price and the winner are the same on both
+// sides. (If an honest bidder won, its identity would differ between the sides: allowed
+// leakage, not a privacy breach.)
+restriction D1Bid:
+  "not (Ex #i. DOne('B3', '1') @ #i) & not (Ex #i. DOne('B3', '2') @ #i)"
+
+// AV-net cancellation as above. The colluders know their own keys, but the adversary also
+// needs the key x_kj of the other honest bidder (from In), which is never published, so with
+// two honest bidders neither rule can fire. The rules are kept so that this is shown, not
+// assumed.
+rule AVnetCancel_B1:
+    [ !BidderPos(~id, 'B1', $j, p, a, x, r), !BidderPos(~id2, 'B2', $j, p2, a2, x2, r2), In(x2) ]
+  --> [ Out(cg(bit1, x, r)) ]
+
+rule AVnetCancel_B2:
+    [ !BidderPos(~id, 'B2', $j, p, a, x, r), !BidderPos(~id1, 'B1', $j, p1, a1, x1, r1), In(x1) ]
+  --> [ Out(cg(bit1, x, r)) ]
+#endif
+
+#ifdef PRIVACY
+// Honest registration: keys for j = 0 and b_0, published with pi_key.
+rule Register:
+    [ !Slot($V), !HSlot($V), Fr(~id), Fr(~x0), Fr(~r0) ]
+  --[ OnlyOnce($V) ]->
+    [ Out(<'reg', $V, pk(~x0), pk(~r0), cg(bit0, ~x0, ~r0), zkKey($V, ~x0, ~r0)>)
+    , Pending(~id, $V, '1'), Pending(~id, $V, '2'), Pending(~id, $V, '3')
+    ]
+
+// Honest commitment to the bid bit p_j (diff terms), published with pi_bit.
+rule HCommit:
+    [ Pending(~id, $V, $j), !HBid($V, $j, p, d), Fr(~a), Fr(~x), Fr(~r) ]
+  --[ OnlyOnce(<'commit', $V, $j>) ]->
+    [ !BidderPos(~id, $V, $j, p, ~a, ~x, ~r)
+    , Out(<'com', $V, $j, com(p, ~a), pk(~x), pk(~r), zkCom($V, $j, p, ~a, ~x, ~r)>) ]
+
+// Honest round j: publishes b = cg(d, x, r); the verifier accepts it (honest_accepted, T3) and
+// adds d to the tally. The bit d is fixed in !HBid: the colluder restriction gives
+// T_1 = T_2 = 0 on every trace, so d = p OR d(<-j) is 111 for the bid 101 and 011 for the bid
+// 010. The round is not gated on T_{j-1}: the adversary may see b earlier than in the protocol,
+// which only adds behaviours. (Computing d here with or2 and a status selector gave each
+// round several equation variants; the tally combines four rounds, and the equivalence proof
+// split into every combination. The race logic itself is proved in the T3 model.)
+rule HRound:
+    [ !BidderPos(~id, $V, $j, p, a, x, r), !HBid($V, $j, p, d) ]
+  --[ OnlyOnce(<'round', $V, $j>) ]->
+    [ Post($V, $j, d), Out(<'cg', $V, $j, cg(d, x, r)>) ]
+
+// Colluder: at each position it contributes any bit of the adversary's choice to the tally.
+// This includes the bits d = p AND d(<-j) that the verifier accepts (check_in_race, check_out,
+// T3) and more, so the adversary here is at least as strong as in the protocol. A colluder's
+// own commitments and cryptograms are known to the adversary, so they are not published.
+rule DRegister:
+    [ !Slot($V), !DSlot($V) ]
+  --[ OnlyOnce($V) ]->
+    [ DPending($V, '1'), DPending($V, '2'), DPending($V, '3') ]
+
+rule DPost1:
+    [ DPending($V, $j) ] --[ OnlyOnce(<'round', $V, $j>), DOne($V, $j) ]-> [ Post($V, $j, bit1) ]
+
+rule DPost0:
+    [ DPending($V, $j) ] --[ OnlyOnce(<'round', $V, $j>) ]-> [ Post($V, $j, bit0) ]
+
+// Tally in one step (T_j = 0 iff some accepted bit is 0); only T_j is published.
+rule Tally:
+    [ Post('B1', $j, d1), Post('B2', $j, d2), Post('B3', $j, d3), Post('B4', $j, d4) ]
+  -->
+    [ Acc($j, e(d1) + e(d2) + e(d3) + e(d4)) ]
+
+rule TallyDone1:
+    [ Acc($j, e(bit1) + e(bit1) + e(bit1) + e(bit1)) ]
+  --[ OnlyOnce(<'T', $j>), Tallied($j, bit1) ]->
+    [ Out(<'T', $j, bit1>) ]
+
+rule TallyDone0:
+    [ Acc($j, e(bit0) + rest) ]
+  --[ OnlyOnce(<'T', $j>), Tallied($j, bit0) ]->
+    [ Out(<'T', $j, bit0>) ]
+
+// Sanity (proved on both sides with --prove=priv_executable): a full run publishes T_1 … T_3,
+// so the equivalence is not true only because nothing happens.
+lemma priv_executable:
+  exists-trace
+  "Ex t3 #i1 #i2 #i3. Tallied('1', bit0) @ #i1 & Tallied('2', bit0) @ #i2 & Tallied('3', t3) @ #i3"
+#endif
+
+end

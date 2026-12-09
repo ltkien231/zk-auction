@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Goal-ranking oracle for tamarin/auction.spthy.
+Goal-ranking oracle for tamarin/auction.spthy (reverse) and tamarin/seal_auction.spthy (forward).
 
 Tamarin passes the lemma name as argv[1] and the open goals on stdin, one per line,
 as "N: goal". The oracle prints goal indices in the order they should be solved.
@@ -18,7 +18,7 @@ import sys
 
 # Lemmas about the race and the price: they should use the reused tally and status lemmas,
 # not unroll the tally chain or the bidders' round history.
-HIGH_LEVEL = ("alive_", "race_", "upper_", "price_", "winner_")
+HIGH_LEVEL = ("alive_", "race_", "upper_", "lower_", "price_", "winner_")
 
 
 def rank_high_level(goal: str) -> int:
