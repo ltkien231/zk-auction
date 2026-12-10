@@ -246,14 +246,27 @@ utils/
   nizk.ts              # Generic prover/verifier + statement builders (mirror NIZK.sol / Auction.sol)
   bidder.ts            # Bidder class: stateful client wrapper (owns d and b history, generates proofs)
   simulator.ts         # Off-chain auction simulator built on Bidder; verifies every proof (runAuction)
+  index.ts             # Re-exports
 
 scripts/
   gas-benchmark.ts     # `yarn gas`: full auctions for several n, writes gas/nizk.md
+  client-benchmark.ts  # `yarn bench`: client computation time, writes eval/client-time.md
+  cost-table.py        # `yarn cost`: gas to ETH/USD on Ethereum (1 gwei) and Base, writes eval/cost.md
+  scaling-benchmark.ts # gas of deploy, settle and the timeouts vs n; largest n under 2^24, writes eval/scaling.md
+  base-fee.ts          # read-only Base mainnet: EIP-2537 check, L2 price, L1 data fee, writes eval/base-fee.md
+  testnet-run.ts       # real auctions on Base Sepolia (happy, stall-round, silent-winner, sweep), writes eval/testnet/
 
 gas/
   baseline.md          # Step 5: gas without NIZK
   nizk.md              # Step 6: gas with NIZK verification
-  index.ts             # Re-exports
+
+eval/
+  client-time.md       # client proving/verification times
+  cost.md              # cost in ETH/USD, Ethereum and Base
+  scaling.md           # O(n) transactions and the bidder limit (about 530)
+  base-fee.md          # Base mainnet fee snapshot
+  static-analysis.md   # Slither results and test coverage
+  testnet.md           # summary of the Base Sepolia runs (Step 9); per-run details in eval/testnet/
 
 tamarin/
   auction.spthy        # Symbolic model, reverse auction (min): correctness, privacy, accountability
@@ -319,6 +332,7 @@ Each bidder instantiates a `Bidder(p, c)`, calls `setContext({ chainId, contract
 - The contract stores `T` with `T[0] = 1` (`getT()`), which is the format `Bidder.round` expects.
 - `BIT_LENGTH = 16` is a compile-time constant in Solidity.
 - Hardhat is configured with `hardfork: "prague"` so the local test node exposes the EIP-2537 precompiles.
+- Network `baseSepolia` (chain id 84532, `https://sepolia.base.org` or `BASE_SEPOLIA_RPC`): accounts from `MNEMONIC` in `.env` (101 HD accounts, account 0 = purchaser), or from `PRIVATE_KEY`. `.env` is git-ignored and loaded with `process.loadEnvFile`.
 - `@noble/curves` v2.x API: use `G1.Point` (not `G1.ProjectivePoint`), `G1.Point.ZERO` for identity, `utils.randomSecretKey()` for random scalars.
 
 ---
@@ -362,6 +376,11 @@ See *Tamarin Model* below, sub-steps T1–T6, and *Summary of results (T6)* ther
 ### Step 8: Reverse auction (min) — done
 
 Contract and TypeScript client switched to the reverse auction; see *Reverse Auction (min)*. The Tamarin model was switched too and every result was proved again; see *Tamarin model of the reverse auction*.
+
+### Step 9: Evaluation and public testnet — done
+
+- Cost on Ethereum (1 gwei) and Base (`eval/cost.md`, `eval/base-fee.md`), bidder limit about 530 from the O(n) transactions (`eval/scaling.md`), client times, Slither and coverage.
+- Runs on Base Sepolia (2026-12-10, `scripts/testnet-run.ts`, `eval/testnet.md`): points version n = 4 (normal flow, `timeoutRound`, silent winner with π_lose and `timeoutReveal`) and n = 100, hash version n = 4. Gas equals the local gas up to a few hundred gas; every run ended with a contract balance of 0.
 
 ---
 

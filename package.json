@@ -8,7 +8,11 @@
     "test": "hardhat test",
     "test-gas": "REPORT_GAS=true hardhat test",
     "test-js": "mocha --require ts-node/register 'test/**/*.test.ts'",
-    "gas": "hardhat run scripts/gas-benchmark.ts"
+    "gas": "hardhat run scripts/gas-benchmark.ts",
+    "bench": "ts-node scripts/client-benchmark.ts",
+    "cost": "python3 scripts/cost-table.py",
+    "coverage": "SOLIDITY_COVERAGE=true hardhat coverage --testfiles test/Auction.ts",
+    "slither": "slither . --hardhat-ignore-compile"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-ignition": "^0.15.0",

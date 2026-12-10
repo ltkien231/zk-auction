@@ -1,0 +1,231 @@
+{
+  "variant": "points",
+  "scenario": "stall-round",
+  "n": 4,
+  "chainId": 84532,
+  "contract": "0x42e642e8B39809b3D9EB13062F460b6e3fF136ae",
+  "deployBlock": 69698636,
+  "periods": {
+    "registration": "1800",
+    "round": "90",
+    "reveal": "600",
+    "lose": "600",
+    "settle": "600"
+  },
+  "rounds": [
+    {
+      "j": 1,
+      "seconds": 2.546,
+      "firstBlock": 69698675,
+      "lastBlock": 69698675
+    }
+  ],
+  "regTime": 3.85,
+  "totalTime": 101.582,
+  "txs": [
+    {
+      "label": "fund",
+      "party": "purchaser",
+      "hash": "0x075399722056ea8890aebc937d43b85485735b119ff2c19a9f9716bd89570c88",
+      "block": 69698622,
+      "gasUsed": "21000",
+      "gasPrice": "6000000",
+      "l1Fee": "367",
+      "bytes": 0,
+      "sentAt": 1796861591357,
+      "minedAt": 1796861593332
+    },
+    {
+      "label": "fund",
+      "party": "purchaser",
+      "hash": "0xfdc3ea0a2bf45a1ddf66f3648ec8624b9787cd09d28b58d67a5917228a0453f2",
+      "block": 69698622,
+      "gasUsed": "21000",
+      "gasPrice": "6000000",
+      "l1Fee": "367",
+      "bytes": 0,
+      "sentAt": 1796861591507,
+      "minedAt": 1796861593332
+    },
+    {
+      "label": "fund",
+      "party": "purchaser",
+      "hash": "0x345804dc4067dcbd9bac696a2f14d24fe03f9084397d6f834fb1bdd360a3ee34",
+      "block": 69698622,
+      "gasUsed": "21000",
+      "gasPrice": "6000000",
+      "l1Fee": "367",
+      "bytes": 0,
+      "sentAt": 1796861591207,
+      "minedAt": 1796861594019
+    },
+    {
+      "label": "fund",
+      "party": "purchaser",
+      "hash": "0x0ca8caef2fc86f9c78df5a21151b77c37bd614c9ee401607584099758822de05",
+      "block": 69698622,
+      "gasUsed": "21000",
+      "gasPrice": "6000000",
+      "l1Fee": "367",
+      "bytes": 0,
+      "sentAt": 1796861591056,
+      "minedAt": 1796861594064
+    },
+    {
+      "label": "deploy",
+      "party": "purchaser",
+      "hash": "0xda097f4c94af4cdc7e453c6fc80ccc4adcdc4d380e77c1cfc40b3b1e62f0bac3",
+      "block": 69698636,
+      "gasUsed": "4596843",
+      "gasPrice": "6000000",
+      "l1Fee": "38607",
+      "bytes": 21893,
+      "sentAt": 1796861594064,
+      "minedAt": 1796861596518
+    },
+    {
+      "label": "addBidder",
+      "party": "bidder3",
+      "hash": "0x20b06d2ee41a375425320dd19f5863caf84acd4952a755089d594bb230f1c329",
+      "block": 69698654,
+      "gasUsed": "9126418",
+      "gasPrice": "6000000",
+      "l1Fee": "43648",
+      "bytes": 23044,
+      "sentAt": 1796861597867,
+      "minedAt": 1796861599818
+    },
+    {
+      "label": "addBidder",
+      "party": "bidder2",
+      "hash": "0x55fd980266b18413a6224780840e6f452832280ae2f14b37bab6a8e428ee5d7c",
+      "block": 69698654,
+      "gasUsed": "10286490",
+      "gasPrice": "6000000",
+      "l1Fee": "43613",
+      "bytes": 23044,
+      "sentAt": 1796861597653,
+      "minedAt": 1796861599845
+    },
+    {
+      "label": "addBidder",
+      "party": "bidder1",
+      "hash": "0xa0cd2b77981bcf7e0008ea79bcd9709b5908db4646be5f13ccf74c5c9d646f7a",
+      "block": 69698655,
+      "gasUsed": "9170123",
+      "gasPrice": "6007473",
+      "l1Fee": "43579",
+      "bytes": 23044,
+      "sentAt": 1796861597444,
+      "minedAt": 1796861600127
+    },
+    {
+      "label": "addBidder",
+      "party": "bidder4",
+      "hash": "0x06a9f99353c89fb27abd648cae297f5010e891a5e94d7e0cdc98f7455a95889b",
+      "block": 69698655,
+      "gasUsed": "9126430",
+      "gasPrice": "6007473",
+      "l1Fee": "43705",
+      "bytes": 23044,
+      "sentAt": 1796861598082,
+      "minedAt": 1796861600752
+    },
+    {
+      "label": "submitCryptogram",
+      "party": "bidder2",
+      "hash": "0x859bc707d403bd78b46e2cf70c8c63abbfa766978e6291e91cd628ccb466f708",
+      "block": 69698675,
+      "gasUsed": "838717",
+      "gasPrice": "6000000",
+      "l1Fee": "2991",
+      "bytes": 1252,
+      "sentAt": 1796861602229,
+      "minedAt": 1796861604612
+    },
+    {
+      "label": "submitCryptogram",
+      "party": "bidder3",
+      "hash": "0xc85274662d7887226a59a22a1c2371232466a8390d741bdc76b91c2cf9c767f5",
+      "block": 69698675,
+      "gasUsed": "753205",
+      "gasPrice": "6000000",
+      "l1Fee": "2988",
+      "bytes": 1252,
+      "sentAt": 1796861602286,
+      "minedAt": 1796861604625
+    },
+    {
+      "label": "submitCryptogram",
+      "party": "bidder1",
+      "hash": "0xe5a11a46c10f77a1e36c13bd2c9e730312c9e7946cb8af5b20634e9e47006324",
+      "block": 69698675,
+      "gasUsed": "753181",
+      "gasPrice": "6000000",
+      "l1Fee": "2963",
+      "bytes": 1252,
+      "sentAt": 1796861602171,
+      "minedAt": 1796861604638
+    },
+    {
+      "label": "timeoutRound",
+      "party": "purchaser",
+      "hash": "0xd14e032de717bcf81fee4c60925888b9681e5bf6c399f794d8fd2983777edd83",
+      "block": 69699121,
+      "gasUsed": "168237",
+      "gasPrice": "6000000",
+      "l1Fee": "493",
+      "bytes": 4,
+      "sentAt": 1796861691109,
+      "minedAt": 1796861693126
+    },
+    {
+      "label": "withdraw",
+      "party": "bidder1",
+      "hash": "0x74d363816fe2e206808045f52a9cc81a43b2410badb093716622e4408a1a69d0",
+      "block": 69699132,
+      "gasUsed": "28602",
+      "gasPrice": "6000000",
+      "l1Fee": "493",
+      "bytes": 4,
+      "sentAt": 1796861693466,
+      "minedAt": 1796861695301
+    },
+    {
+      "label": "withdraw",
+      "party": "purchaser",
+      "hash": "0x64829cacfd6a8d58d5d66abe0135f92e80fbb6215cbd03affe41b13db62e61cd",
+      "block": 69699132,
+      "gasUsed": "28602",
+      "gasPrice": "6000000",
+      "l1Fee": "493",
+      "bytes": 4,
+      "sentAt": 1796861693400,
+      "minedAt": 1796861695307
+    },
+    {
+      "label": "withdraw",
+      "party": "bidder2",
+      "hash": "0xbbfb9dd229ca35b85d8005079236e689904cde55dbdd16d825b516b834d6db79",
+      "block": 69699132,
+      "gasUsed": "28602",
+      "gasPrice": "6000000",
+      "l1Fee": "493",
+      "bytes": 4,
+      "sentAt": 1796861693466,
+      "minedAt": 1796861695316
+    },
+    {
+      "label": "withdraw",
+      "party": "bidder3",
+      "hash": "0x2e4a74039c4618e0caaf056fc873296c09335e81334ef00952d05a2a443fb683",
+      "block": 69699132,
+      "gasUsed": "28602",
+      "gasPrice": "6000000",
+      "l1Fee": "493",
+      "bytes": 4,
+      "sentAt": 1796861693463,
+      "minedAt": 1796861695382
+    }
+  ]
+}

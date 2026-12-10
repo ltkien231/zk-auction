@@ -1,0 +1,65 @@
+diff --git a/Users/kienle/Documents/Master/Thesis/code/scripts/testnet-run.ts b/scripts/testnet-run.ts
+index a65c30c..956bb07 100644
+--- a/Users/kienle/Documents/Master/Thesis/code/scripts/testnet-run.ts
++++ b/scripts/testnet-run.ts
+@@ -16,9 +16,9 @@
+ import hre from "hardhat";
+ import { mkdirSync, writeFileSync, existsSync, readFileSync } from "fs";
+ import { getAddress, parseEther, formatEther, Hex, parseAbi, serializeTransaction } from "viem";
+-import { Bidder, BIT_LENGTH, viemToPoint, lastDecidingPosition } from "../utils";
++import { Bidder, BIT_LENGTH, lastDecidingPosition, xColumns } from "../utils";
+ 
+-const VARIANT = "points"; // the hash-storage version (branch feature/gas-calldata) sets "hashes"
++const VARIANT = "hashes"; // the hash-storage version (branch feature/gas-calldata) sets "hashes"
+ const c = BIT_LENGTH;
+ const N = Number(process.env.N ?? 4);
+ const SCENARIO = process.env.SCENARIO ?? "happy";
+@@ -189,6 +189,8 @@ async function main() {
+   await pool(bidders, CONCURRENCY, async (v, k) =>
+     v.setIndex(Number(await retry(() => auction.read.bidderIndex([bw[k].account.address]), "index"))));
+   const regTime = (now() - tReg) / 1000;
++  // The contract stores only hashes of the keys: the X columns come from the BidderAdded events.
++  const cols = xColumns(await retry(() => auction.getEvents.BidderAdded({}, { fromBlock: BigInt(deployBlock) }), "logs"));
+   console.log(`registered ${N} bidders (${regTime.toFixed(0)} s)`);
+ 
+   // ---------- Phase 3: rounds
+@@ -196,8 +198,8 @@ async function main() {
+   const lastRound = SCENARIO === "stall-round" ? 1 : c;
+   for (let j = 1; j <= lastRound; j++) {
+     // VARIANT-SPECIFIC: read the X columns
+-    const Xj = (await retry(() => auction.read.getXColumn([BigInt(j)]), "col")).map(viemToPoint);
+-    const Xp = (await retry(async () => auction.read.getXColumn([await auction.read.lastDeciding()]), "col")).map(viemToPoint);
++    const Xj = cols[j];
++    const Xp = cols[Number(await retry(() => auction.read.lastDeciding(), "ld"))];
+     const T = (await retry(() => auction.read.getT(), "T")).map(Number);
+     const active = SCENARIO === "stall-round" ? bidders.slice(0, N - 1) : bidders;
+     const tr = now();
+@@ -205,7 +207,7 @@ async function main() {
+       const s = v.round(j, Xj, Xp, T);
+       // VARIANT-SPECIFIC: submitCryptogram arguments
+       return track("submitCryptogram", `bidder${k + 1}`, () =>
+-        auction.write.submitCryptogram([BigInt(j), s.b, s.epsilon, s.proof], { account: bw[k].account, gas: GAS_SUBMIT }));
++        auction.write.submitCryptogram([BigInt(j), s.b, s.epsilon, s.keys, s.prev, s.proof], { account: bw[k].account, gas: GAS_SUBMIT }));
+     });
+     const blocks = rs.map((r) => r.block);
+     rounds.push({ j, seconds: (now() - tr) / 1000, firstBlock: Math.min(...blocks), lastBlock: Math.max(...blocks) });
+@@ -226,16 +228,16 @@ async function main() {
+     if (SCENARIO === "happy") {
+       // VARIANT-SPECIFIC: declareWinner arguments
+       await track("declareWinner", `bidder${winnerIdx + 1}`, () =>
+-        auction.write.declareWinner([bidders[winnerIdx].reveal(jStar)], { account: bw[winnerIdx].account }));
++        auction.write.declareWinner([bidders[winnerIdx].reveal(jStar), bidders[winnerIdx].opening(jStar, cols[jStar])], { account: bw[winnerIdx].account }));
+       await track("settle", "purchaser", () => auction.write.settle({ value: price }));
+       await track("finalize", "purchaser", () => auction.write.finalize());
+     } else {
+       await waitPast(await auction.read.revealDeadline(), "reveal");
+       // VARIANT-SPECIFIC: X column at j*
+-      const col = (await retry(() => auction.read.getXColumn([BigInt(jStar)]), "col")).map(viemToPoint);
++      const col = cols[jStar];
+       await pool(bidders, CONCURRENCY, async (v, k) => {
+         if (v.isWinner(jStar)) return;
+-        await track("proveLoss", `bidder${k + 1}`, () => auction.write.proveLoss([v.proveLoss(jStar, col)], { account: bw[k].account }));
++        await track("proveLoss", `bidder${k + 1}`, () => auction.write.proveLoss([v.proveLoss(jStar, col), v.opening(jStar, col)], { account: bw[k].account }));
+       });
+       await waitPast(await auction.read.loseDeadline(), "loss");
+       await track("timeoutReveal", "purchaser", () => auction.write.timeoutReveal());
