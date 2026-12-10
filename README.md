@@ -46,6 +46,8 @@ stalled and refunds the others.
 | `scripts/cost-table.py` | Gas to ETH/USD (Ethereum and Base) and block-capacity table; writes `eval/cost.md` |
 | `scripts/scaling-benchmark.ts` | Gas of the functions that grow with n, largest n under the 2^24 gas cap; writes `eval/scaling.md` |
 | `scripts/base-fee.ts` | Reads Base mainnet: EIP-2537 check, L2 gas price, L1 data fee of our transactions; writes `eval/base-fee.md` |
+| `contracts/SBRAC.sol`, `test/SBRAC.ts`, `utils/sbrac.ts` | Reimplementation of SBRAC from its paper (not the original code) and the attacks showing that its bit messages are not bound to the committed bid |
+| `scripts/sbrac-gas.ts` | Gas of the SBRAC reimplementation on the same platform, compared with `Auction.sol`; writes `gas/sbrac.md` |
 | `scripts/testnet-run.ts` | Runs real auctions on Base Sepolia; writes `eval/testnet/` (summary in `eval/testnet.md`) |
 | `tamarin/auction.spthy` | Tamarin model of the reverse auction |
 | `tamarin/seal_auction.spthy` | The same model for the forward auction (highest bid wins), from which the reverse one was derived |
