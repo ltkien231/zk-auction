@@ -133,7 +133,9 @@ One file has three variants:
 |---|---|---|---|
 | correctness | (none) | price = minimum committed bid, only a holder of it can claim, completeness, bids fixed | 42/42 lemmas verified, about 13 min |
 | accountability | `-D=ACCOUNT` | every stall is attributed to a dishonest bidder; π_lose | 55/55 lemmas verified, about 23 min |
+| control without π_lose | `-D=ACCOUNT -D=NO_LOSE --prove=exec_no_lose_honest_blamed` | silent winner, honest loser blamed (counterexample to `honest_never_blamed`) | trace found, 157 steps, about 5 min |
 | privacy | `--diff -D=PRIVACY --prove=Observational_equivalence` | losing bids private with 2 honest bidders | verified, about 75 s |
+| privacy, more swaps | add `-D=SWAP_SAME`, `-D=SWAP_LATE` or `-D=SWAP_PREFIX` | same, other pairs of drop-out rounds (with the default: all pairs for 3-bit bids) | verified, about 60 s each |
 | collusion bound | `--diff -D=PRIVACY -D=ONE_HONEST` | 1 honest bidder | attack found in 8 steps (bound is tight) |
 | control | `--diff -D=PRIVACY -D=ONE_HONEST -D=NO_CANCEL` | same, without the AV-net cancellation rule | verified |
 

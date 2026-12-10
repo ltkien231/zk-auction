@@ -27,6 +27,9 @@
  *   - default: the T3 model above (correctness with dishonest bidders, trace lemmas);
  *   - -D=ACCOUNT: the T3 model plus deadlines, blame and pi_lose (T5), with the T3
  *     correctness lemmas and the accountability lemmas;
+ *   - -D=ACCOUNT -D=NO_LOSE: control without pi_lose. Honest holders of the lowest bid still
+ *     reveal in time; honest losers have no way to clear themselves. honest_never_blamed is
+ *     expected to be falsified (an honest loser is blamed when a dishonest winner is silent);
  *   - -D=PRIVACY (with --diff): the reduced privacy model at the end of the file (T4),
  *     variants -D=ONE_HONEST and -D=NO_CANCEL. Tamarin does not support nested #ifdef/#else,
  *     so the conditions are flat (#ifdef PRIVACY & not ONE_HONEST).
@@ -259,8 +262,18 @@ rule Price:
     [ ]
 
 // After T_3, the verifier's b_i<- is b_ij*, V's cryptogram at the last deciding position j*.
+#endif
+#ifdef not PRIVACY & not NO_LOSE
 rule Final:
     [ VReady(~vs, $V, '3', b) ] --> [ !Final($V, b) ]
+#endif
+#ifdef not PRIVACY & NO_LOSE
+// Control without pi_lose: the same rule with an action label (labels do not change the set of
+// traces), so that the reveal assumption below can refer to b_ij*.
+rule Final:
+    [ VReady(~vs, $V, '3', b) ] --[ FinalCg($V, b) ]-> [ !Final($V, b) ]
+#endif
+#ifdef not PRIVACY
 
 // ─── Phase 4: winner ───────────────────────────────────────────────────────
 
@@ -611,6 +624,9 @@ restriction honest_responsive:
 // known. Like pi_ij, pi_lose is an ideal proof: the verifier accepts <'lose', V> iff V's own
 // b_j* is a 1-cryptogram. (With a proof term zkLose(V, x), Tamarin searched for how the
 // adversary could know x, and the helper lemmas timed out.) Honest losers send it.
+// Omitted in the control -D=NO_LOSE.
+#endif
+#ifdef ACCOUNT & not PRIVACY & not NO_LOSE
 rule HonestLose:
     [ !Final($V, cg(bit1, x, ~r)), !BidderPos(~id, $V, $js, p, a, x, ~r) ]
   --[ OnlyOnce(<'lose', $V>) ]->
@@ -620,6 +636,8 @@ rule LoseCheck:
     [ !Final($V, cg(bit1, x, r)), In(<'lose', $V>) ]
   --[ Lost($V) ]->
     [ ]
+#endif
+#ifdef ACCOUNT & not PRIVACY
 
 rule RevealDeadline:
     [ !T('3', t) ]
@@ -646,9 +664,20 @@ restriction RevealBlame:
   "All V #b. RevealBlame(V) @ #b ==> not (Ex #w. Winner(V) @ #w) & not (Ex #l. Lost(V) @ #l)"
 
 // Assumption: an honest bidder reveals or proves that it lost before the reveal deadline.
+#endif
+#ifdef ACCOUNT & not PRIVACY & not NO_LOSE
 restriction honest_responsive_reveal:
   "All V #d #h. RevealDeadline() @ #d & Honest(V) @ #h ==>
      (Ex #w. Winner(V) @ #w & #w < #d) | (Ex #l. Lost(V) @ #l & #l < #d)"
+#endif
+#ifdef ACCOUNT & not PRIVACY & NO_LOSE
+// Control without pi_lose: only an honest holder of the lowest bid (0-cryptogram at j*) can
+// act, and it reveals before the reveal deadline. An honest loser has nothing to post.
+restriction honest_responsive_reveal:
+  "All V x r #f #d #h. FinalCg(V, cg(bit0, x, r)) @ #f & RevealDeadline() @ #d & Honest(V) @ #h ==>
+     Ex #w. Winner(V) @ #w & #w < #d"
+#endif
+#ifdef ACCOUNT & not PRIVACY
 
 // ─── Lemmas (accountability) ───────────────────────────────────────────────
 
@@ -756,15 +785,50 @@ lemma reveal_stall_min_holder [hide_lemma=check_in_race, hide_lemma=check_out, h
      Ex V #b1 #b2 #b3. BidBit(V, '1', t1) @ #b1 & BidBit(V, '2', t2) @ #b2 & BidBit(V, '3', t3) @ #b3
      & not (Ex #w. Winner(V) @ #w) & not (Ex #l. Lost(V) @ #l) & not (Ex #h. Honest(V) @ #h)"
 #endif
+#ifdef ACCOUNT & not PRIVACY & NO_LOSE
+
+// Control without pi_lose (counterexample to honest_never_blamed): the same run as
+// exec_reveal_stall, B3 holds the lowest bid and stays silent, and the honest loser B1, which
+// has no way to prove that it lost, is blamed together with B3.
+lemma exec_no_lose_honest_blamed [hide_lemma=committed_check, hide_lemma=committed_bits, hide_lemma=check_in_race, hide_lemma=check_out, hide_lemma=round_bit, hide_lemma=round_bidbit, hide_lemma=status_first, hide_lemma=status_deciding, hide_lemma=status_not_deciding, hide_lemma=tally_zero, hide_lemma=tally_one, hide_lemma=tally_witness, hide_lemma=step_post, hide_lemma=step_all, hide_lemma=tally_all, hide_lemma=round_exists, hide_lemma=round_history, hide_lemma=tallied_prev_3, hide_lemma=round_prev_bid, hide_lemma=round3_bids, hide_lemma=in_race_2, hide_lemma=in_race_3, hide_lemma=race_2, hide_lemma=race_3, hide_lemma=alive_2, hide_lemma=alive_3_zero, hide_lemma=alive_3_one, hide_lemma=alive_3, hide_lemma=winner_zero, hide_lemma=winner_race, hide_lemma=winner_deciding]:
+  exists-trace
+  "Ex #s #s1 #hb #k3 #k4 #c1 #c2 #c3 #d1 #d2 #d3.
+       RevealStuck() @ #s & RevealBlame('B3') @ #s
+     & Blame('B1', 'reveal') @ #s1 & Honest('B1') @ #hb
+     & DKeys('B3', 'x30', 'r30') @ #k3 & DKeys('B4', 'x40', 'r40') @ #k4
+     & DCom('B3', '1', 'a31', 'x31', 'r31') @ #c1 & BidBit('B3', '1', bit0) @ #c1
+     & DCom('B3', '2', 'a32', 'x32', 'r32') @ #c2 & BidBit('B3', '2', bit0) @ #c2
+     & DCom('B3', '3', 'a33', 'x33', 'r33') @ #c3 & BidBit('B3', '3', bit1) @ #c3
+     & DCom('B4', '1', 'a41', 'x41', 'r41') @ #d1 & BidBit('B4', '1', bit1) @ #d1
+     & DCom('B4', '2', 'a42', 'x42', 'r42') @ #d2 & BidBit('B4', '2', bit1) @ #d2
+     & DCom('B4', '3', 'a43', 'x43', 'r43') @ #d3 & BidBit('B4', '3', bit0) @ #d3
+     & (Ex #e1 #e2 #e3 #f1 #f2 #f3.
+          DSub('B3', '1', cg(bit0, 'x31', 'r31')) @ #e1 & DSub('B3', '2', cg(bit0, 'x32', 'r32')) @ #e2
+        & DSub('B3', '3', cg(bit1, 'x33', 'r33')) @ #e3 & DSub('B4', '1', cg(bit1, 'x41', 'r41')) @ #f1
+        & DSub('B4', '2', cg(bit1, 'x42', 'r42')) @ #f2 & DSub('B4', '3', cg(bit1, 'x43', 'r43')) @ #f3)
+     & (Ex #g1 #g2 #g3 #h1 #h2 #h3 #m1 #m2 #m3 #n1 #n2 #n3.
+          Check('B1', '0', '1', bit0, bit0, bit0) @ #g1 & Check('B1', '1', '2', bit1, bit0, bit1) @ #g2
+        & Check('B1', '2', '3', bit0, bit1, bit1) @ #g3
+        & Check('B2', '0', '1', bit1, bit0, bit1) @ #h1 & Check('B2', '1', '2', bit0, bit1, bit1) @ #h2
+        & Check('B2', '2', '3', bit0, bit1, bit1) @ #h3
+        & Check('B3', '0', '1', bit0, bit0, bit0) @ #m1 & Check('B3', '1', '2', bit0, bit0, bit0) @ #m2
+        & Check('B3', '2', '3', bit1, bit0, bit1) @ #m3
+        & Check('B4', '0', '1', bit1, bit0, bit1) @ #n1 & Check('B4', '1', '2', bit1, bit1, bit1) @ #n2
+        & Check('B4', '2', '3', bit0, bit1, bit1) @ #n3)"
+#endif
 
 // ═══ Privacy model (T4), selected with -D=PRIVACY ═══════════════════════════
 //
 // Observational equivalence (tamarin-prover --diff -D=PRIVACY). B1 (H1) is honest and bids
 // diff(101, 010): on the left it leaves the race at j = 1, on the right at j = 2. The goal
 // says the colluders cannot tell the two apart. Variants:
-//   default      B2 (H2) is honest and bids 001; B3, B4 collude. Expected: equivalence holds.
+//   default      B2 (H2) is honest and bids diff(010, 101) (swap); B3, B4 collude, B3 holds a
+//                bid of at most 001. Expected: equivalence holds.
+//   SWAP_SAME, SWAP_LATE, SWAP_PREFIX
+//                further swap instances with two honest bidders (see below); together with
+//                the default they cover every pair of drop-out rounds for c = 3.
 //   ONE_HONEST   B2, B3, B4 all collude (n - 1); B2 commits 001 (restriction D3Bid).
-//                Expected: attack, via the AV-net cancellation oracle.
+//                Expected: attack, via the AV-net cancellation oracle (NO_CANCEL: control).
 //
 // What the colluders see: the honest registration, commitments and cryptograms (opaque terms
 // with diff bits inside) and the public results T_j. The model reuses the T3 results instead
@@ -808,7 +872,7 @@ rule AVnetCancel_B1:
     [ !BidderPos(~id, 'B1', $j, p, a, x, r) ] --> [ Out(cg(bit1, x, r)) ]
 #endif
 
-#ifdef PRIVACY & not ONE_HONEST
+#ifdef PRIVACY & not ONE_HONEST & not SWAP_SAME & not SWAP_LATE & not SWAP_PREFIX
 rule Setup:
     [ ]
   --[ OnlyOnce('setup') ]->
@@ -829,6 +893,74 @@ rule Setup:
 // leakage, not a privacy breach.)
 restriction D1Bid:
   "not (Ex #i. DOne('B3', '1') @ #i) & not (Ex #i. DOne('B3', '2') @ #i)"
+#endif
+
+// Further swap instances (two honest bidders, colluders as before). A losing bidder submits
+// d_j = T_j before the round in which it drops out and 1 from then on, so what the colluders
+// see of the honest bidders depends only on the price and on the two drop-out rounds. With
+// the default instance (drop-out rounds 1 and 2), these cover every pair for c = 3:
+//   SWAP_SAME    price 010, bids 100 <-> 110: both drop out in round 1
+//   SWAP_LATE    price 010, bids 011 <-> 100: rounds 3 and 1
+//   SWAP_PREFIX  price 100, bids 101 <-> 110: rounds 3 and 2 (prefix 1 shared with the price)
+// The price is fixed by restricting the colluders' bits, as in D1Bid (DZero labels DPost0; an
+// action label does not change the set of traces); the colluder B3 holds the price, so both
+// honest bidders lose on both sides.
+#ifdef PRIVACY & SWAP_SAME
+rule Setup:
+    [ ]
+  --[ OnlyOnce('setup') ]->
+    [ !Slot('B1'), !Slot('B2'), !Slot('B3'), !Slot('B4')
+    , !HBid('B1', '1', bit1, bit1), !HBid('B1', '2', diff(bit0, bit1), bit1), !HBid('B1', '3', bit0, bit1)
+    , !HBid('B2', '1', bit1, bit1), !HBid('B2', '2', diff(bit1, bit0), bit1), !HBid('B2', '3', bit0, bit1)
+    , !HSlot('B1'), !HSlot('B2'), !DSlot('B3'), !DSlot('B4')
+    , !Succ('0', '1'), !Succ('1', '2'), !Succ('2', '3')
+    , !T('0', bit0)
+    ]
+
+// Price 010: B3 submits 0 at positions 1 and 3, and no colluder submits 0 at position 2.
+restriction Price:
+  "not (Ex #i. DOne('B3', '1') @ #i) & not (Ex #i. DOne('B3', '3') @ #i)
+   & not (Ex V #i. DZero(V, '2') @ #i)"
+#endif
+#ifdef PRIVACY & SWAP_LATE
+rule Setup:
+    [ ]
+  --[ OnlyOnce('setup') ]->
+    [ !Slot('B1'), !Slot('B2'), !Slot('B3'), !Slot('B4')
+    , !HBid('B1', '1', diff(bit0, bit1), diff(bit0, bit1)), !HBid('B1', '2', diff(bit1, bit0), bit1)
+    , !HBid('B1', '3', diff(bit1, bit0), bit1)
+    , !HBid('B2', '1', diff(bit1, bit0), diff(bit1, bit0)), !HBid('B2', '2', diff(bit0, bit1), bit1)
+    , !HBid('B2', '3', diff(bit0, bit1), bit1)
+    , !HSlot('B1'), !HSlot('B2'), !DSlot('B3'), !DSlot('B4')
+    , !Succ('0', '1'), !Succ('1', '2'), !Succ('2', '3')
+    , !T('0', bit0)
+    ]
+
+// Price 010: B3 submits 0 at positions 1 and 3, and no colluder submits 0 at position 2.
+restriction Price:
+  "not (Ex #i. DOne('B3', '1') @ #i) & not (Ex #i. DOne('B3', '3') @ #i)
+   & not (Ex V #i. DZero(V, '2') @ #i)"
+#endif
+#ifdef PRIVACY & SWAP_PREFIX
+rule Setup:
+    [ ]
+  --[ OnlyOnce('setup') ]->
+    [ !Slot('B1'), !Slot('B2'), !Slot('B3'), !Slot('B4')
+    , !HBid('B1', '1', bit1, bit1), !HBid('B1', '2', diff(bit0, bit1), diff(bit0, bit1))
+    , !HBid('B1', '3', diff(bit1, bit0), bit1)
+    , !HBid('B2', '1', bit1, bit1), !HBid('B2', '2', diff(bit1, bit0), diff(bit1, bit0))
+    , !HBid('B2', '3', diff(bit0, bit1), bit1)
+    , !HSlot('B1'), !HSlot('B2'), !DSlot('B3'), !DSlot('B4')
+    , !Succ('0', '1'), !Succ('1', '2'), !Succ('2', '3')
+    , !T('0', bit0)
+    ]
+
+// Price 100: no colluder submits 0 at position 1, and B3 submits 0 at positions 2 and 3.
+restriction Price:
+  "not (Ex V #i. DZero(V, '1') @ #i)
+   & not (Ex #i. DOne('B3', '2') @ #i) & not (Ex #i. DOne('B3', '3') @ #i)"
+#endif
+#ifdef PRIVACY & not ONE_HONEST
 
 // AV-net cancellation as above. The colluders know their own keys, but the adversary also
 // needs the key x_kj of the other honest bidder (from In), which is never published, so with
@@ -884,7 +1016,7 @@ rule DPost1:
     [ DPending($V, $j) ] --[ OnlyOnce(<'round', $V, $j>), DOne($V, $j) ]-> [ Post($V, $j, bit1) ]
 
 rule DPost0:
-    [ DPending($V, $j) ] --[ OnlyOnce(<'round', $V, $j>) ]-> [ Post($V, $j, bit0) ]
+    [ DPending($V, $j) ] --[ OnlyOnce(<'round', $V, $j>), DZero($V, $j) ]-> [ Post($V, $j, bit0) ]
 
 // Tally in one step (T_j = 0 iff some accepted bit is 0); only T_j is published.
 rule Tally:
@@ -907,6 +1039,23 @@ rule TallyDone0:
 lemma priv_executable:
   exists-trace
   "Ex t3 #i1 #i2 #i3. Tallied('1', bit0) @ #i1 & Tallied('2', bit0) @ #i2 & Tallied('3', t3) @ #i3"
+#endif
+#ifdef PRIVACY & SWAP_SAME
+lemma priv_executable_swap:
+  exists-trace
+  "Ex #i1 #i2 #i3. Tallied('1', bit0) @ #i1 & Tallied('2', bit1) @ #i2 & Tallied('3', bit0) @ #i3"
+#endif
+#ifdef PRIVACY & SWAP_LATE
+lemma priv_executable_swap:
+  exists-trace
+  "Ex #i1 #i2 #i3. Tallied('1', bit0) @ #i1 & Tallied('2', bit1) @ #i2 & Tallied('3', bit0) @ #i3"
+#endif
+#ifdef PRIVACY & SWAP_PREFIX
+lemma priv_executable_swap:
+  exists-trace
+  "Ex #i1 #i2 #i3. Tallied('1', bit1) @ #i1 & Tallied('2', bit0) @ #i2 & Tallied('3', bit0) @ #i3"
+#endif
+#ifdef PRIVACY
 #endif
 
 end
