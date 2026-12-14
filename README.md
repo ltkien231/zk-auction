@@ -9,8 +9,9 @@ A sealed-bid reverse (procurement) auction without an auctioneer, based on the S
 - Every message is checked on-chain with a NIZK proof on BLS12-381, using the EIP-2537
   precompiles (Prague).
 - Every phase has a deadline. A party that stalls is identified and loses its deposit.
-- The protocol is verified symbolically in Tamarin: correctness, privacy of losing bids, and
-  accountability.
+- The protocol is verified symbolically in Tamarin: correctness, swap privacy of losing bids, and
+  accountability. Privacy is SEAL's exclusive privacy: a coalition may learn the lowest honest bid
+  (see the tests *Exclusive privacy* in `test/protocol.test.ts`).
 
 ## Protocol in brief
 
@@ -40,7 +41,7 @@ stalled and refunds the others.
 | `contracts/Auction.sol` | Auction contract (registration, rounds, winner, settlement, timeouts) |
 | `contracts/NIZK.sol`, `contracts/BLS12381.sol` | Generic on-chain proof verifier, EIP-2537 wrappers |
 | `utils/` | TypeScript client: `Bidder` class, prover/verifier (`nizk.ts`), off-chain simulator |
-| `test/` | Hardhat integration tests and unit tests (82 tests) |
+| `test/` | Hardhat integration tests and unit tests (90 tests: 82 for the protocol, 8 for the SBRAC attack) |
 | `scripts/gas-benchmark.ts` | Full auctions for several n; writes `gas/nizk.md` |
 | `scripts/client-benchmark.ts` | Client computation time; writes `eval/client-time.md` |
 | `scripts/cost-table.py` | Gas to ETH/USD (Ethereum and Base) and block-capacity table; writes `eval/cost.md` |
@@ -136,7 +137,7 @@ One file has three variants:
 | correctness | (none) | price = minimum committed bid, only a holder of it can claim, completeness, bids fixed | 42/42 lemmas verified, about 13 min |
 | accountability | `-D=ACCOUNT` | every stall is attributed to a dishonest bidder; π_lose | 55/55 lemmas verified, about 23 min |
 | control without π_lose | `-D=ACCOUNT -D=NO_LOSE --prove=exec_no_lose_honest_blamed` | silent winner, honest loser blamed (counterexample to `honest_never_blamed`) | trace found, 157 steps, about 5 min |
-| privacy | `--diff -D=PRIVACY --prove=Observational_equivalence` | losing bids private with 2 honest bidders | verified, about 75 s |
+| privacy | `--diff -D=PRIVACY --prove=Observational_equivalence` | swapping 2 honest losing bids is not observable | verified, about 75 s |
 | privacy, more swaps | add `-D=SWAP_SAME`, `-D=SWAP_LATE` or `-D=SWAP_PREFIX` | same, other pairs of drop-out rounds (with the default: all pairs for 3-bit bids) | verified, about 60 s each |
 | collusion bound | `--diff -D=PRIVACY -D=ONE_HONEST` | 1 honest bidder | attack found in 8 steps (bound is tight) |
 | control | `--diff -D=PRIVACY -D=ONE_HONEST -D=NO_CANCEL` | same, without the AV-net cancellation rule | verified |

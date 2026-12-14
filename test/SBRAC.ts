@@ -2,8 +2,7 @@
  * SBRAC (Chen et al., JISA 2022): the per-bit messages are not bound to the committed bid.
  *
  * contracts/SBRAC.sol implements SBRAC as in the paper (Fig. 4, Remark, Table 2) on BLS12-381, with the
- * paper's round proof ("paper" mode) or a sound OR proof of the statement the paper intends ("strict"
- * mode). In both modes a bidder can submit the bits of any bid it likes, not the bid it committed to:
+ * paper's round proof. A bidder can submit the bits of any bid it likes, not the bid it committed to:
  *
  *   A1  withdraw a committed bid (submit the bits of 2^l − 1): the auction completes normally, but the
  *       price is not the lowest committed bid. With two accounts, one bidder wins at its higher bid.
@@ -13,7 +12,7 @@
  *   A4  a bidder whose committed bid is neither the highest nor the lowest submits the cryptograms of a
  *       bid below all others: every round accepts it and the price bits are those of the faked bid, but
  *       at the end nobody, the attacker included, can open a commitment to the recorded price.
- *   A3  (paper mode only) the round proof does not involve X_ij, S_ij: any e_ij = k·T_ij is accepted.
+ *   A3  the round proof does not involve X_ij, S_ij: any e_ij = k·T_ij is accepted.
  *
  * Control: the same deviations are rejected by contracts/Auction.sol, whose round proof π_ij links
  * b_ij to the committed bit ε_ij and to the bidder's previous cryptogram.
@@ -26,7 +25,7 @@ import {
   epsilonToViem, intToBitsMSB, pointToViem, prevDecidingPosition, proveOr,
   randomScalar, roundBranches, scalarMul, TAGS, viemToPoint,
 } from "../utils";
-import { SbracBidder, SbracMode as Mode, paperProof, strictProof } from "../utils/sbrac";
+import { SbracBidder, paperProof } from "../utils/sbrac";
 
 const L = 16;                        // SBRAC.L
 const DEPOSIT = parseEther("1");
@@ -35,13 +34,13 @@ const ALL_ONES = 2 ** L - 1;         // the bit pattern of a bidder that has dro
 
 // ─── Running an SBRAC auction ───────────────────────────────────────────────
 
-async function deploySbrac(mode: Mode, nBidders: number) {
+async function deploySbrac(nBidders: number) {
   const [purchaser, ...rest] = await hre.viem.getWalletClients();
   const wallets = rest.slice(0, nBidders);
   const H = scalarMul(G_POINT, randomScalar()); // h = g^sh, sh discarded (paper: Setup)
-  const sbrac = await hre.viem.deployContract("SBRAC", [BigInt(nBidders), pointToViem(H), mode === "strict"], { value: DEPOSIT });
+  const sbrac = await hre.viem.deployContract("SBRAC", [BigInt(nBidders), pointToViem(H)], { value: DEPOSIT });
   const publicClient = await hre.viem.getPublicClient();
-  return { sbrac, purchaser, wallets, H, publicClient, mode };
+  return { sbrac, purchaser, wallets, H, publicClient };
 }
 type SbracCtx = Awaited<ReturnType<typeof deploySbrac>>;
 
@@ -58,15 +57,10 @@ async function registerAll(d: SbracCtx, committed: number[], submitted = committ
   return bidders;
 }
 
-/** Bidder k's submission for round j, in the deployment's proof mode, with e = k·T. */
+/** Bidder k's submission for round j with e = k·T and the paper's round proof. */
 async function submitOne(d: SbracCtx, v: SbracBidder, k: number, j: number, e: G1Point, kExp: bigint, real: number) {
   const T = viemToPoint(await d.sbrac.read.tallyKey([BigInt(v.index), BigInt(j)]));
-  const account = d.wallets[k].account;
-  if (d.mode === "paper") {
-    return d.sbrac.write.submit([BigInt(j), pointToViem(e), paperProof(v, j, T, e, kExp, real)], { account });
-  }
-  const ctx = { chainId: BigInt(await d.publicClient.getChainId()), contract: d.sbrac.address, bidder: getAddress(account.address) };
-  return d.sbrac.write.submitStrict([BigInt(j), pointToViem(e), strictProof(v, ctx, j, T, e, kExp, real)], { account });
+  return d.sbrac.write.submit([BigInt(j), pointToViem(e), paperProof(v, j, T, e, kExp, real)], { account: d.wallets[k].account });
 }
 
 /** All L rounds; every bidder follows its `submitted` bits. Returns the price bits. */
@@ -109,115 +103,104 @@ async function balanceOf(d: SbracCtx) {
 describe("SBRAC (reimplementation): per-bit messages are not bound to the commitment", function () {
   this.timeout(600_000);
 
-  for (const mode of ["paper", "strict"] as const) {
-    describe(`${mode} round proof`, function () {
-      it("honest run: price = min(bids), the lowest bidder wins, everybody is paid", async function () {
-        const d = await deploySbrac(mode, BIDS.length);
-        const bidders = await registerAll(d, BIDS);
-        await runRounds(d, bidders);
-        expect(await d.sbrac.read.clearingPrice()).to.equal(BigInt(Math.min(...BIDS)));
-        expect(await tryDeclare(d, bidders)).to.deep.equal([2]);
-        const price = await d.sbrac.read.clearingPrice();
-        await d.sbrac.write.refund({ account: d.purchaser.account, value: price });
-        await d.sbrac.write.finalize({ account: d.purchaser.account });
-        expect(await balanceOf(d)).to.equal(0n);
-      });
+  it("honest run: price = min(bids), the lowest bidder wins, everybody is paid", async function () {
+    const d = await deploySbrac(BIDS.length);
+    const bidders = await registerAll(d, BIDS);
+    await runRounds(d, bidders);
+    expect(await d.sbrac.read.clearingPrice()).to.equal(BigInt(Math.min(...BIDS)));
+    expect(await tryDeclare(d, bidders)).to.deep.equal([2]);
+    const price = await d.sbrac.read.clearingPrice();
+    await d.sbrac.write.refund({ account: d.purchaser.account, value: price });
+    await d.sbrac.write.finalize({ account: d.purchaser.account });
+    expect(await balanceOf(d)).to.equal(0n);
+  });
 
-      it("A1: a committed bid can be withdrawn; with two accounts a bidder wins at its higher bid", async function () {
-        // One attacker controls bidder 2 (commits 324) and bidder 0 (commits 583). Bidder 2 submits the
-        // bits of 2^l − 1, i.e. behaves as if it had dropped out in round 1. Every message is accepted.
-        const d = await deploySbrac(mode, BIDS.length);
-        const submitted = [...BIDS];
-        submitted[2] = ALL_ONES;
-        const bidders = await registerAll(d, BIDS, submitted);
-        await runRounds(d, bidders);
+  it("A1: a committed bid can be withdrawn; with two accounts a bidder wins at its higher bid", async function () {
+    // One attacker controls bidder 2 (commits 324) and bidder 0 (commits 583). Bidder 2 submits the
+    // bits of 2^l − 1, i.e. behaves as if it had dropped out in round 1. Every message is accepted.
+    const d = await deploySbrac(BIDS.length);
+    const submitted = [...BIDS];
+    submitted[2] = ALL_ONES;
+    const bidders = await registerAll(d, BIDS, submitted);
+    await runRounds(d, bidders);
 
-        // The price is the second lowest committed bid, not the lowest (Property 1 of the paper fails).
-        expect(await d.sbrac.read.clearingPrice()).to.equal(583n);
-        expect(Math.min(...BIDS)).to.equal(324);
+    // The price is the second lowest committed bid, not the lowest (Property 1 of the paper fails).
+    expect(await d.sbrac.read.clearingPrice()).to.equal(583n);
+    expect(Math.min(...BIDS)).to.equal(324);
 
-        // The attacker's second account opens its commitment and wins; the auction completes normally.
-        expect(await tryDeclare(d, bidders)).to.deep.equal([0]);
-        expect(getAddress(await d.sbrac.read.winnerID())).to.equal(getAddress(d.wallets[0].account.address));
-        await d.sbrac.write.refund({ account: d.purchaser.account, value: 583n });
-        await d.sbrac.write.finalize({ account: d.purchaser.account });
-        expect(await d.sbrac.read.finished()).to.equal(true);
-        expect(await balanceOf(d)).to.equal(0n); // the withdrawn bidder also got its deposit back
-      });
+    // The attacker's second account opens its commitment and wins; the auction completes normally.
+    expect(await tryDeclare(d, bidders)).to.deep.equal([0]);
+    expect(getAddress(await d.sbrac.read.winnerID())).to.equal(getAddress(d.wallets[0].account.address));
+    await d.sbrac.write.refund({ account: d.purchaser.account, value: 583n });
+    await d.sbrac.write.finalize({ account: d.purchaser.account });
+    expect(await d.sbrac.read.finished()).to.equal(true);
+    expect(await balanceOf(d)).to.equal(0n); // the withdrawn bidder also got its deposit back
+  });
 
-      it("A2: bits below every committed bid make the price unopenable; all deposits stay locked", async function () {
-        // Bidder 1 commits 903 but submits the bits of 300, below every committed bid.
-        const d = await deploySbrac(mode, BIDS.length);
-        const submitted = [...BIDS];
-        submitted[1] = 300;
-        const bidders = await registerAll(d, BIDS, submitted);
-        await runRounds(d, bidders);
-        expect(await d.sbrac.read.clearingPrice()).to.equal(300n);
+  it("A2: bits below every committed bid make the price unopenable; all deposits stay locked", async function () {
+    // Bidder 1 commits 903 but submits the bits of 300, below every committed bid.
+    const d = await deploySbrac(BIDS.length);
+    const submitted = [...BIDS];
+    submitted[1] = 300;
+    const bidders = await registerAll(d, BIDS, submitted);
+    await runRounds(d, bidders);
+    expect(await d.sbrac.read.clearingPrice()).to.equal(300n);
 
-        // Nobody committed to 300: every WinnerDeclare fails, including the honest lowest bidder's.
-        expect(await tryDeclare(d, bidders)).to.deep.equal([]);
-        await expect(d.sbrac.write.refund({ account: d.purchaser.account, value: 300n })).to.be.rejectedWith("No winner");
-        await expect(d.sbrac.write.finalize({ account: d.purchaser.account })).to.be.rejectedWith("Not refunded");
+    // Nobody committed to 300: every WinnerDeclare fails, including the honest lowest bidder's.
+    expect(await tryDeclare(d, bidders)).to.deep.equal([]);
+    await expect(d.sbrac.write.refund({ account: d.purchaser.account, value: 300n })).to.be.rejectedWith("No winner");
+    await expect(d.sbrac.write.finalize({ account: d.purchaser.account })).to.be.rejectedWith("Not refunded");
 
-        // The purchaser's and all bidders' deposits are locked; the contract has no other exit.
-        expect(await balanceOf(d)).to.equal(DEPOSIT * BigInt(BIDS.length + 1));
-        // Every cryptogram of every bidder was accepted with a valid proof, so the on-chain record does not
-        // single out bidder 1: its messages have the same form as an honest bidder's with bid 300.
-        expect(await d.sbrac.read.currentRound()).to.equal(BigInt(L + 1));
-      });
+    // The purchaser's and all bidders' deposits are locked; the contract has no other exit.
+    expect(await balanceOf(d)).to.equal(DEPOSIT * BigInt(BIDS.length + 1));
+    // Every cryptogram of every bidder was accepted with a valid proof, so the on-chain record does not
+    // single out bidder 1: its messages have the same form as an honest bidder's with bid 300.
+    expect(await d.sbrac.read.currentRound()).to.equal(BigInt(L + 1));
+  });
 
-      it("A4: a middle bidder fakes the lowest bid; every round accepts it, and the recorded price cannot be opened", async function () {
-        // Committed bids 583, 903, 324, 785: bidder 3 commits 785, neither the highest nor the lowest.
-        // In the rounds it submits the cryptograms of the bid 100, as if it held the lowest bid.
-        const attacker = 3;
-        const fake = 100;
-        const sorted = [...BIDS].sort((a, b) => a - b);
-        expect(BIDS[attacker]).to.be.greaterThan(sorted[0]).and.lessThan(sorted[sorted.length - 1]);
-        expect(fake).to.be.lessThan(sorted[0]);
+  it("A4: a middle bidder fakes the lowest bid; every round accepts it, and the recorded price cannot be opened", async function () {
+    // Committed bids 583, 903, 324, 785: bidder 3 commits 785, neither the highest nor the lowest.
+    // In the rounds it submits the cryptograms of the bid 100, as if it held the lowest bid.
+    const attacker = 3;
+    const fake = 100;
+    const sorted = [...BIDS].sort((a, b) => a - b);
+    expect(BIDS[attacker]).to.be.greaterThan(sorted[0]).and.lessThan(sorted[sorted.length - 1]);
+    expect(fake).to.be.lessThan(sorted[0]);
 
-        const d = await deploySbrac(mode, BIDS.length);
-        const submitted = [...BIDS];
-        submitted[attacker] = fake;
-        const bidders = await registerAll(d, BIDS, submitted);
-        const priceBits = await runRounds(d, bidders); // throws if any submission is rejected
+    const d = await deploySbrac(BIDS.length);
+    const submitted = [...BIDS];
+    submitted[attacker] = fake;
+    const bidders = await registerAll(d, BIDS, submitted);
+    const priceBits = await runRounds(d, bidders); // throws if any submission is rejected
 
-        // Nobody notices during the rounds: the attacker submitted in all L rounds with valid proofs, and the
-        // price bits are exactly those of the faked bid, i.e. the attacker appears to hold the lowest bid.
-        const attackerIndex = BigInt(bidders[attacker].index);
-        expect(await d.sbrac.read.lastRound([attackerIndex])).to.equal(BigInt(L));
-        expect(priceBits).to.deep.equal(intToBitsMSB(fake, L));
-        expect(await d.sbrac.read.clearingPrice()).to.equal(BigInt(fake));
-        // The honest bidders behaved as losers from the first round where 100 is below their bid.
-        expect(bidders.filter((_, k) => k !== attacker).every((v) => !v.inRace)).to.equal(true);
+    // Nobody notices during the rounds: the attacker submitted in all L rounds with valid proofs, and the
+    // price bits are exactly those of the faked bid, i.e. the attacker appears to hold the lowest bid.
+    const attackerIndex = BigInt(bidders[attacker].index);
+    expect(await d.sbrac.read.lastRound([attackerIndex])).to.equal(BigInt(L));
+    expect(priceBits).to.deep.equal(intToBitsMSB(fake, L));
+    expect(await d.sbrac.read.clearingPrice()).to.equal(BigInt(fake));
+    // The honest bidders behaved as losers from the first round where 100 is below their bid.
+    expect(bidders.filter((_, k) => k !== attacker).every((v) => !v.inRace)).to.equal(true);
 
-        // At the end the recorded price cannot be opened: the attacker's commitment is to 785, and nobody
-        // committed to 100. The honest lowest bidder (324) cannot claim either.
-        await expect(d.sbrac.write.winnerDeclare([bidders[attacker].comwit], { account: d.wallets[attacker].account }))
-          .to.be.rejectedWith("Invalid opening");
-        expect(await tryDeclare(d, bidders)).to.deep.equal([]);
-        expect(await d.sbrac.read.winnerID()).to.equal("0x0000000000000000000000000000000000000000");
-        await expect(d.sbrac.write.refund({ account: d.purchaser.account, value: BigInt(fake) })).to.be.rejectedWith("No winner");
-        expect(await balanceOf(d)).to.equal(DEPOSIT * BigInt(BIDS.length + 1)); // all deposits locked
-      });
+    // At the end the recorded price cannot be opened: the attacker's commitment is to 785, and nobody
+    // committed to 100. The honest lowest bidder (324) cannot claim either.
+    await expect(d.sbrac.write.winnerDeclare([bidders[attacker].comwit], { account: d.wallets[attacker].account }))
+      .to.be.rejectedWith("Invalid opening");
+    expect(await tryDeclare(d, bidders)).to.deep.equal([]);
+    expect(await d.sbrac.read.winnerID()).to.equal("0x0000000000000000000000000000000000000000");
+    await expect(d.sbrac.write.refund({ account: d.purchaser.account, value: BigInt(fake) })).to.be.rejectedWith("No winner");
+    expect(await balanceOf(d)).to.equal(DEPOSIT * BigInt(BIDS.length + 1)); // all deposits locked
+  });
 
-      it(mode === "paper"
-        ? "A3: an arbitrary e = k·T (k unrelated to X_ij, S_ij) is accepted"
-        : "A3 does not apply: an arbitrary e = k·T is rejected by the sound proof", async function () {
-        const d = await deploySbrac(mode, BIDS.length);
-        const bidders = await registerAll(d, BIDS);
-        const v = bidders[0];
-        const T = viemToPoint(await d.sbrac.read.tallyKey([BigInt(v.index), 1n]));
-        const k = randomScalar();
-        const tx = submitOne(d, v, 0, 1, scalarMul(T, k), k, 0);
-        if (mode === "paper") {
-          await tx;
-          expect(await d.sbrac.read.roundCount()).to.equal(1n);
-        } else {
-          await expect(tx).to.be.rejectedWith("Invalid proof");
-        }
-      });
-    });
-  }
+  it("A3: an arbitrary e = k·T (k unrelated to X_ij, S_ij) is accepted", async function () {
+    const d = await deploySbrac(BIDS.length);
+    const bidders = await registerAll(d, BIDS);
+    const v = bidders[0];
+    const T = viemToPoint(await d.sbrac.read.tallyKey([BigInt(v.index), 1n]));
+    const k = randomScalar();
+    await submitOne(d, v, 0, 1, scalarMul(T, k), k, 0);
+    expect(await d.sbrac.read.roundCount()).to.equal(1n);
+  });
 });
 
 // ─── Control: the same deviations on contracts/Auction.sol ──────────────────

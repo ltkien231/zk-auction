@@ -178,4 +178,50 @@ describe("Protocol simulator", function () {
       checkAuction(bids, 16);
     });
   });
+
+  /**
+   * Exclusive privacy (as in SEAL): a coalition C, even a single honest-but-curious bidder, can compute
+   * K_j = −Σ_{c∈C} x_cj·Y_cj from its own keys. Since Σ_i x_ij·Y_ij = O, Σ_{h∉C} b_hj = K_j iff every
+   * bidder outside C submitted a 1-cryptogram. C thus learns, per round, the AND of the honest bidders'
+   * d_hj, which is the d history of the lowest honest bid: its bits up to the round in which it drops out.
+   */
+  describe("Exclusive privacy: what a coalition learns", function () {
+    /** The view of coalition C: bit j is 1 iff all bidders outside C submitted 1-cryptograms. */
+    function coalitionView(bids: number[], coalition: number[], c: number) {
+      const { transcript, bidders } = runAuction(bids, c);
+      // The coalition uses only its own secret keys (private in Bidder, read here for the test only).
+      const xOf = (k: number) => (bidders[k] as unknown as { secret: { x: bigint[] } }).secret.x;
+      const view: number[] = [];
+      for (let j = 1; j <= c; j++) {
+        const Xj = transcript.registrations.map((reg) => reg.X[j]);
+        let sum = G_ZERO;
+        transcript.b.forEach((bk, k) => {
+          sum = pointAdd(sum, coalition.includes(k) ? scalarMul(computeY(Xj, k), xOf(k)[j]) : bk[j]);
+        });
+        view.push(sum.equals(G_ZERO) ? 1 : 0);
+      }
+      // The view equals the d history of the lowest honest bid.
+      const honest = bids.map((_, k) => k).filter((k) => !coalition.includes(k));
+      const lowest = honest.reduce((a, k) => (bids[k] < bids[a] ? k : a));
+      expect(view).to.deep.equal(bidders[lowest].dHistory.slice(1));
+      return { view: parseInt(view.join(""), 2), price: transcript.winningPrice };
+    }
+
+    it("a curious winner reads the second-lowest bid (case A1)", function () {
+      const { view, price } = coalitionView([20, 21, 200, 210], [0], 8);
+      expect(price).to.equal(20);
+      expect(view).to.equal(21);
+    });
+
+    it("same price and own bid, different view (case A2)", function () {
+      const { view, price } = coalitionView([20, 150, 200, 210], [0], 8);
+      expect(price).to.equal(20);
+      expect(view).to.equal(0b11111111);
+    });
+
+    it("swapping two honest bids does not change the view (cases B1, B2)", function () {
+      expect(coalitionView([20, 21, 250, 240], [0, 2], 8).view).to.equal(21);
+      expect(coalitionView([20, 240, 250, 21], [0, 2], 8).view).to.equal(21);
+    });
+  });
 });

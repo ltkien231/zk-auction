@@ -3,14 +3,13 @@
  * attack tests (test/SBRAC.ts) and the gas comparison (scripts/sbrac-gas.ts). Follows Section 4.3 and
  * the Remark / Table 2 of the paper, on BLS12-381 in additive notation.
  */
-import { encodeAbiParameters, keccak256, toBytes } from "viem";
-import { G_POINT, G_ZERO, G1Point, ProofContext, R_ORDER, intToBitsMSB, pointAdd, pointToViem, proveOr, randomScalar, scalarMul } from "./index";
+import { encodeAbiParameters, keccak256 } from "viem";
+import { G_POINT, G_ZERO, G1Point, R_ORDER, intToBitsMSB, pointAdd, pointToViem, randomScalar, scalarMul } from "./index";
 
 /** Bit length l of a bid; must match SBRAC.L. */
 export const SBRAC_L = 16;
 const L = SBRAC_L;
 
-export const SBRAC_TAG_ROUND = keccak256(toBytes("SBRAC_ROUND"));
 const mod = (a: bigint) => ((a % R_ORDER) + R_ORDER) % R_ORDER;
 
 // ─── SBRAC client (Section 4.3 and the Remark of the paper) ─────────────────
@@ -31,8 +30,6 @@ const lin = (P: G1Point, a: bigint, Q: G1Point, b: bigint) => {
   const t = (p: G1Point, s: bigint) => (mod(s) === 0n ? G_ZERO : p.multiplyUnsafe(mod(s)));
   return pointAdd(t(P, a), t(Q, b));
 };
-
-export type SbracMode = "paper" | "strict";
 
 /**
  * One SBRAC bidder. `p` is the committed bid; `submitted` is the bid whose bits the bidder actually
@@ -107,13 +104,3 @@ export function paperProof(v: SbracBidder, j: number, T: G1Point, e: G1Point, k:
   const h2 = mod(hash(w1, w2) - h1);
   return { w1: pointToViem(w1), w2: pointToViem(w2), k1, k2: mod(c - k * h2), h1, h2 };
 }
-
-/** Sound OR proof [X = x·G ∧ e = x·T] ∨ [S = s·G ∧ e = s·T] (strict mode). */
-export function strictProof(v: SbracBidder, ctx: ProofContext, j: number, T: G1Point, e: G1Point, k: bigint, real: number) {
-  const branches = [
-    [{ base: G_POINT, pub: v.X[j - 1], w: 0 }, { base: T, pub: e, w: 0 }],
-    [{ base: G_POINT, pub: v.S[j - 1], w: 0 }, { base: T, pub: e, w: 0 }],
-  ];
-  return proveOr(SBRAC_TAG_ROUND, ctx, j, 0, branches, real, [k]);
-}
-

@@ -7,18 +7,18 @@
  * and did not execute proof verification in its measurements). The reimplemented SBRAC is also insecure
  * (test/SBRAC.ts), so this compares an insecure protocol with a secure one on equal terms.
  *
- * Runs an honest auction (deploy → addBidder → l rounds → winnerDeclare → refund → finalize) for each n and
- * each proof mode ("paper": the equations of the paper; "strict": a sound OR proof), and writes gas/sbrac.md
- * with the per-bidder totals of Auction.sol (read from gas/nizk.md) for comparison.
+ * Runs an honest auction (deploy → addBidder → l rounds → winnerDeclare → refund → finalize) for each n, with
+ * the round proof of the paper, and writes gas/sbrac.md with the per-bidder totals of Auction.sol (read from
+ * gas/nizk.md) for comparison.
  *
  * Usage: npx hardhat run scripts/sbrac-gas.ts
  *        N_LIST=4 npx hardhat run scripts/sbrac-gas.ts
  */
 import hre from "hardhat";
 import { readFileSync, writeFileSync } from "fs";
-import { getAddress, parseEther, Hex } from "viem";
+import { parseEther, Hex } from "viem";
 import { G_POINT, pointToViem, randomScalar, scalarMul, viemToPoint } from "../utils";
-import { SBRAC_L, SbracBidder, SbracMode, paperProof, strictProof } from "../utils/sbrac";
+import { SBRAC_L, SbracBidder, paperProof } from "../utils/sbrac";
 
 const L = SBRAC_L;
 const DEPOSIT = parseEther("1");
@@ -36,16 +36,15 @@ function bidsFor(n: number): number[] {
 const avg = (xs: bigint[]) => xs.reduce((a, b) => a + b, 0n) / BigInt(xs.length);
 const fmt = (x: bigint | number) => BigInt(x).toLocaleString("en-US");
 
-async function runOnce(n: number, mode: SbracMode) {
+async function runOnce(n: number) {
   const publicClient = await hre.viem.getPublicClient();
   const [purchaser, ...rest] = await hre.viem.getWalletClients();
   const wallets = rest.slice(0, n);
   const gasOf = async (hash: Hex) => (await publicClient.waitForTransactionReceipt({ hash })).gasUsed;
-  const chainId = BigInt(await publicClient.getChainId());
 
   const H = scalarMul(G_POINT, randomScalar());
   const { contract: sbrac, deploymentTransaction } = await hre.viem.sendDeploymentTransaction(
-    "SBRAC", [BigInt(n), pointToViem(H), mode === "strict"], { value: DEPOSIT });
+    "SBRAC", [BigInt(n), pointToViem(H)], { value: DEPOSIT });
   const deploy = await gasOf(deploymentTransaction.hash);
 
   const bids = bidsFor(n);
@@ -65,11 +64,8 @@ async function runOnce(n: number, mode: SbracMode) {
       const { k: kExp, real } = v.next(j);
       const T = viemToPoint(await sbrac.read.tallyKey([BigInt(v.index), BigInt(j)]));
       const e = scalarMul(T, kExp);
-      const account = wallets[k].account;
-      const hash = mode === "paper"
-        ? await sbrac.write.submit([BigInt(j), pointToViem(e), paperProof(v, j, T, e, kExp, real)], { account })
-        : await sbrac.write.submitStrict([BigInt(j), pointToViem(e),
-            strictProof(v, { chainId, contract: sbrac.address, bidder: getAddress(account.address) }, j, T, e, kExp, real)], { account });
+      const hash = await sbrac.write.submit([BigInt(j), pointToViem(e), paperProof(v, j, T, e, kExp, real)],
+        { account: wallets[k].account });
       sub.push(await gasOf(hash));
     }
     const bit = Number(BigInt(await sbrac.read.clearingPrice()) & 1n);
@@ -84,7 +80,7 @@ async function runOnce(n: number, mode: SbracMode) {
   const finalize = await gasOf(await sbrac.write.finalize({ account: purchaser.account }));
 
   const addBidder = avg(reg), submit = avg(sub);
-  return { n, mode, deploy, addBidder, submit, declare, refund, finalize, perBidder: addBidder + BigInt(L) * submit };
+  return { n, deploy, addBidder, submit, declare, refund, finalize, perBidder: addBidder + BigInt(L) * submit };
 }
 
 /** Per-bidder total (addBidder + c rounds) of Auction.sol for n, from the Totals table of gas/nizk.md. */
@@ -96,9 +92,9 @@ function auctionPerBidder(n: number): bigint | undefined {
 
 async function main() {
   const rows = [];
-  for (const n of N_LIST) for (const mode of ["paper", "strict"] as const) {
-    const r = await runOnce(n, mode);
-    console.log(`n=${n} ${mode}: addBidder ${fmt(r.addBidder)}, submit ${fmt(r.submit)}, per bidder ${fmt(r.perBidder)}`);
+  for (const n of N_LIST) {
+    const r = await runOnce(n);
+    console.log(`n=${n}: addBidder ${fmt(r.addBidder)}, submit ${fmt(r.submit)}, per bidder ${fmt(r.perBidder)}`);
     rows.push(r);
   }
   const out = [
@@ -115,25 +111,24 @@ async function main() {
     "",
     "## Per call",
     "",
-    "| n | proof | deploy | addBidder (avg) | submit (avg) | winnerDeclare | refund | finalize |",
-    "|---|---|---|---|---|---|---|---|",
-    ...rows.map((r) => `| ${r.n} | ${r.mode} | ${fmt(r.deploy)} | ${fmt(r.addBidder)} | ${fmt(r.submit)} | ${fmt(r.declare)} | ${fmt(r.refund)} | ${fmt(r.finalize)} |`),
+    "| n | deploy | addBidder (avg) | submit (avg) | winnerDeclare | refund | finalize |",
+    "|---|---|---|---|---|---|---|",
+    ...rows.map((r) => `| ${r.n} | ${fmt(r.deploy)} | ${fmt(r.addBidder)} | ${fmt(r.submit)} | ${fmt(r.declare)} | ${fmt(r.refund)} | ${fmt(r.finalize)} |`),
     "",
     "## Per bidder: addBidder + 16 rounds",
     "",
-    "| n | SBRAC.sol, paper proof | SBRAC.sol, sound proof | Auction.sol (gas/nizk.md) | Auction.sol / SBRAC.sol (sound proof) |",
-    "|---|---|---|---|---|",
+    "| n | SBRAC.sol | Auction.sol (gas/nizk.md) | Auction.sol / SBRAC.sol |",
+    "|---|---|---|---|",
     ...N_LIST.map((n) => {
-      const p = rows.find((r) => r.n === n && r.mode === "paper")!.perBidder;
-      const s = rows.find((r) => r.n === n && r.mode === "strict")!.perBidder;
+      const p = rows.find((r) => r.n === n)!.perBidder;
       const a = auctionPerBidder(n);
-      return `| ${n} | ${fmt(p)} | ${fmt(s)} | ${a ? fmt(a) : "–"} | ${a ? (Number(a) / Number(s)).toFixed(2) : "–"} |`;
+      return `| ${n} | ${fmt(p)} | ${a ? fmt(a) : "–"} | ${a ? (Number(a) / Number(p)).toFixed(2) : "–"} |`;
     }),
     "",
     "## Notes",
     "",
-    "- paper: the round proof exactly as in the paper (X_ij, S_ij only in the hash). sound: a 1-out-of-2 Chaum-Pedersen OR proof",
-    "  [X = x·G ∧ e = x·T] ∨ [S = s·G ∧ e = s·T], verified by the generic NIZK verifier. Neither refers to the commitment.",
+    "- The round proof is exactly that of the paper (Table 2): X_ij and S_ij enter only the hash, and it does not refer to the",
+    "  commitment.",
     "- SBRAC.sol computes the tally key T_ij with a loop over all n bidders in every submission (O(n)); Auction.sol uses the",
     "  constant-time Q_ij − S_j. So SBRAC.sol's submit grows with n, which is a choice of this reimplementation, not of the paper.",
     "- addBidder of SBRAC.sol stores one commitment and 2·l keys and verifies l Schnorr proofs (2 equations each); Auction.sol stores",

@@ -19,14 +19,11 @@ import "./NIZK.sol";
  *   e_ij = T_ij^{s_ij} (b_ij = 0)         → e_ij = s_ij·T_ij
  *   E_j = Π e_ij == 1 → price bit 1       → Σ e_ij == O → price bit 1
  *
- * Proof of e_ij, two modes (fixed at deployment):
- *   - paper  (strict = false): exactly the equations of the Remark / Table 2:
- *       h = H(g, X_ij, S_ij, e_ij, w1, w2, i, j),  h == h1 + h2,
- *       w1 == k1·T_ij + h1·e_ij,  w2 == k2·T_ij + h2·e_ij.
- *     X_ij and S_ij enter only the hash, so this proves only knowledge of some k with e_ij = k·T_ij.
- *   - strict (strict = true): a sound 1-out-of-2 Chaum-Pedersen OR proof of what the paper intends,
- *       [X_ij = x·G ∧ e_ij = x·T_ij] ∨ [S_ij = s·G ∧ e_ij = s·T_ij],
- *     verified by the generic NIZK verifier. Neither mode refers to combid_i or to earlier rounds.
+ * Proof of e_ij, exactly the equations of the Remark / Table 2:
+ *     h = H(g, X_ij, S_ij, e_ij, w1, w2, i, j),  h == h1 + h2,
+ *     w1 == k1·T_ij + h1·e_ij,  w2 == k2·T_ij + h2·e_ij.
+ *   X_ij and S_ij enter only the hash, so this proves only knowledge of some k with e_ij = k·T_ij.
+ *   The proof refers neither to combid_i nor to earlier rounds.
  *
  * Simplifications that do not affect the analysis: the paper's time windows (t_beginCommit, TS, TM) are
  * replaced by event-driven rounds (round j closes when all n bidders submitted; the paper defines no
@@ -36,7 +33,6 @@ import "./NIZK.sol";
 contract SBRAC {
     uint256 public constant L = 16; // bit length l of a bid
     uint256 private constant R_ORDER = NIZK.R_ORDER;
-    bytes32 private constant TAG_ROUND = keccak256("SBRAC_ROUND");
 
     /// Schnorr proof of x_ij and s_ij (Remark): (g^c1, g^c2, r1 = c1 − x·h, r2 = c2 − s·h).
     struct KeyProof {
@@ -59,7 +55,6 @@ contract SBRAC {
     address public immutable purchaser;
     uint256 public immutable deposit;
     uint256 public immutable n;
-    bool public immutable strict;
     BLS12381.G1Point private H; // second Pedersen generator, h = g^sh with sh unknown
 
     address[] public blist;
@@ -82,14 +77,13 @@ contract SBRAC {
     event PriceBit(uint256 indexed j, uint256 bit);
     event WinnerDeclared(address indexed winner, uint256 price);
 
-    constructor(uint256 _n, BLS12381.G1Point memory _H, bool _strict) payable {
+    constructor(uint256 _n, BLS12381.G1Point memory _H) payable {
         require(msg.value > 0, "Purchaser must deposit");
         require(_n >= 2, "Need at least 2 bidders");
         purchaser = msg.sender;
         deposit = msg.value;
         n = _n;
         H = _H;
-        strict = _strict;
     }
 
     // ─── AddBidder ───────────────────────────────────────────────────────────
@@ -138,9 +132,8 @@ contract SBRAC {
         }
     }
 
-    /// @notice Submit e_ij with the proof of Table 2 (paper mode).
+    /// @notice Submit e_ij with the proof of Table 2.
     function submit(uint256 j, BLS12381.G1Point calldata eij, RoundProof calldata p) external {
-        require(!strict, "Paper mode only");
         uint256 i = _checkRound(j);
         BLS12381.G1Point memory T = tallyKey(i, j);
         uint256 h = uint256(keccak256(abi.encode(
@@ -149,23 +142,6 @@ contract SBRAC {
         require(addmod(p.h1, p.h2, R_ORDER) == h, "Invalid proof");
         require(BLS12381.eq(p.w1, BLS12381.msm2(T, p.k1, eij, p.h1)), "Invalid proof");
         require(BLS12381.eq(p.w2, BLS12381.msm2(T, p.k2, eij, p.h2)), "Invalid proof");
-        _accept(i, j, eij);
-    }
-
-    /// @notice Submit e_ij with a sound OR proof [X = x·G ∧ e = x·T] ∨ [S = s·G ∧ e = s·T] (strict mode).
-    function submitStrict(uint256 j, BLS12381.G1Point calldata eij, NIZK.Proof calldata proof) external {
-        require(strict, "Strict mode only");
-        uint256 i = _checkRound(j);
-        BLS12381.G1Point memory T = tallyKey(i, j);
-        BLS12381.G1Point memory g = BLS12381.generator();
-        NIZK.Eq[][] memory br = new NIZK.Eq[][](2);
-        br[0] = new NIZK.Eq[](2);
-        br[0][0] = NIZK.Eq(g, X[i][j], 0);
-        br[0][1] = NIZK.Eq(T, eij, 0);
-        br[1] = new NIZK.Eq[](2);
-        br[1][0] = NIZK.Eq(g, S[i][j], 0);
-        br[1][1] = NIZK.Eq(T, eij, 0);
-        require(NIZK.verify(TAG_ROUND, msg.sender, j, 0, br, proof), "Invalid proof");
         _accept(i, j, eij);
     }
 
